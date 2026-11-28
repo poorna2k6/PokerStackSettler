@@ -1,5 +1,5 @@
 import {
-  MAX_BILLS, MAX_GUESTS, MAX_BILL_CENTS, MAX_LOG, formatCurrency, buildNotepad, parseBackup, parseBuyInUnit, reconcile, solve, toCents,
+  MAX_BILLS, MAX_GUESTS, MAX_BILL_CENTS, MAX_LOG, MAX_PAYMENTS, MAX_PAYMENT_CENTS, type Payment, paymentName, MAX_CHIPS_PER_BUYIN, chipRateCents, chipSummary, reconcileChips, safeChipCount, formatCurrency, buildNotepad, parseBackup, parseBuyInUnit, reconcile, solve, toCents,
   type Bill, type Player, type ReconcileMode, type SavedSession, type SessionData
 } from './engine';
 import { PRESETS, type Preset } from './presets';
@@ -15,6 +15,8 @@ export interface State {
   saved: SavedSession[];
   /** false when the browser refused to persist (private mode, quota, blocked storage) */
   storageOk: boolean;
+  /** another tab on this phone changed the saved game: this tab stops saving so it cannot overwrite it */
+  staleTab: boolean;
   lastSave: string;
 }
 
@@ -42,6 +44,7 @@ export const state: State = {
   session: loadLive() ?? fromPreset(PRESETS[0]),
   saved: loadVault(),
   storageOk: true,
+  staleTab: false,
   lastSave: ''
 };
 // Probe storage once at startup so a blocked browser is flagged before the first edit.
@@ -69,14 +72,46 @@ let persistLocked = false;
  */
 export function lockPersistence() { persistLocked = true; }
 
+// Two tabs share one saved game. When another tab saves it, this tab must not write over it: it locks and asks to reload.
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', e => {
+    if (e.key !== 'stacksettle_live_autosave_v1' || persistLocked) return;
+    persistLocked = true;
+    state.staleTab = true;
+    listeners.forEach(fn => fn());
+  });
+}
+
+let vaultFailed = false;
+/** Writes History. A failed write keeps the warning banner up until a later write works (a save to the live copy must not hide it). */
+function writeVault(): boolean {
+  const ok = saveVault(state.saved);
+  vaultFailed = !ok;
+  if (!ok) state.storageOk = false;
+  return ok;
+}
+
 export function commit() {
-  if (!persistLocked) state.storageOk = saveLive(state.session);
+  if (!persistLocked) state.storageOk = saveLive(state.session) && !vaultFailed;
   state.lastSave = stamp().slice(11);
   commitHooks.forEach(fn => fn());
   listeners.forEach(fn => fn());
 }
 
-export const audit = () => solve(state.session.players, state.session.expenseCents, state.session.defaultBuyIn, state.session.bills ?? [], state.session.round === true);
+/** The settlement as it will be after "Balance & settle": so the preview matches the result to the cent. */
+export function previewAudit() {
+  const s = state.session;
+  let players = s.players;
+  if (!audit().isBalanced && !(audit().totalBuyInCents > 0 && audit().totalPlayerCashOutCents === 0)) {
+    const fixed = s.chipsPerBuyIn
+      ? reconcileChips(players, s.expenseCents, 'proRataWinners', s.defaultBuyIn, s.chipsPerBuyIn)
+      : reconcile(players, s.expenseCents, 'proRataWinners', s.defaultBuyIn);
+    if (solve(fixed, s.expenseCents, s.defaultBuyIn).isBalanced) players = fixed;
+  }
+  return solve(players, s.expenseCents, s.defaultBuyIn, s.bills ?? [], s.round === true, s.payments ?? []);
+}
+
+export const audit = () => solve(state.session.players, state.session.expenseCents, state.session.defaultBuyIn, state.session.bills ?? [], state.session.round === true, state.session.payments ?? []);
 export { paidKey } from './engine';
 
 type Share = NonNullable<SessionData['share']>;
@@ -86,6 +121,12 @@ export const onShareOrphaned = (fn: (old: Share) => void) => replacedHooks.push(
 
 /** Every path that swaps the open session goes through here, so a live link can never be orphaned. */
 function replaceSession(next: SessionData) {
+  // Never throw a game away: a real table with players is put in History first (unless it is already there).
+  const cur = state.session;
+  if (!cur.isDemo && cur.players.length > 0 && next.id !== cur.id) {
+    const known = state.saved.find(x => x.id === cur.id);
+    saveToHistory(known ? known.status : 'Saved before replacing');
+  }
   const old = state.session.share;
   // taking over the SAME live table must not end its link
   if (old && old.code !== next.share?.code) replacedHooks.forEach(fn => fn(old));
@@ -96,18 +137,45 @@ function replaceSession(next: SessionData) {
  * Becoming the host of a table someone else was running. The table that was open on this phone is kept in
  * History first, so nothing is lost.
  */
-export function adoptSharedSession(s: { name: string; defaultBuyIn: number; expenseCents: number; isEnded: boolean; players: Player[]; paid: Record<string, boolean>; bills?: Bill[]; log?: { t: number; m: string }[]; note?: string; round?: boolean }, share: NonNullable<SessionData['share']>) {
+export function adoptSharedSession(s: { name: string; defaultBuyIn: number; expenseCents: number; isEnded: boolean; players: Player[]; paid: Record<string, boolean>; bills?: Bill[]; log?: { t: number; m: string }[]; note?: string; round?: boolean; chipsPerBuyIn?: number; payments?: Payment[] }, share: NonNullable<SessionData['share']>) {
   const cur = state.session;
   if (!cur.isDemo && cur.players.length > 0 && cur.share?.code !== share.code) saveToHistory('Saved before taking over a table');
   replaceSession({
-    id: uid('sess'), name: s.name, defaultBuyIn: s.defaultBuyIn, expenseCents: s.expenseCents, isEnded: s.isEnded,
-    isDemo: false, share, players: s.players.map(p => ({ ...p })), paid: { ...s.paid }, bills: (s.bills ?? []).map(b => ({ ...b })), log: (s.log ?? []).map(e => ({ ...e })), note: s.note ?? '', round: s.round === true
+    id: uid('sess'), name: s.name, defaultBuyIn: s.defaultBuyIn, chipsPerBuyIn: s.chipsPerBuyIn, expenseCents: s.expenseCents, isEnded: s.isEnded,
+    isDemo: false, share, players: s.players.map(p => ({ ...p })), paid: { ...s.paid }, bills: (s.bills ?? []).map(b => ({ ...b })), log: (s.log ?? []).map(e => ({ ...e })), note: s.note ?? '', round: s.round === true, payments: (s.payments ?? []).map(p => ({ ...p }))
   });
   state.tab = 'table';
   commit();
 }
 
 export function setRound(on: boolean) { state.session.round = on; state.session.paid = {}; commit(); }
+/**
+ * Records money one person already handed to another (a part payment or a full one). The balances and the
+ * who-pays-whom list are recomputed from it, so nobody is asked for money they already paid.
+ */
+export function addPayment(fromId: string, toId: string, cents: number): string | null {
+  const s = state.session;
+  const a = audit();
+  const known = (id: string) => a.players.some(p => p.id === id) || a.guests.some(g => g.id === id) || id === '__house_expense__';
+  if (!known(fromId) || !known(toId)) return 'Pick who paid and who received it.';
+  if (fromId === toId) return 'The person who paid and the person who received it must be different.';
+  if (!Number.isFinite(cents) || cents <= 0) return 'Enter an amount greater than $0.';
+  if (cents > MAX_PAYMENT_CENTS) return 'That amount is too large.';
+  if ((s.payments ?? []).length >= MAX_PAYMENTS) return `You can record up to ${MAX_PAYMENTS} payments.`;
+  s.payments = [...(s.payments ?? []), { id: uid('pay'), fromId, toId, cents: Math.round(cents), t: Date.now() }];
+  s.paid = {}; // the amounts to pay changed, so earlier ticks no longer mean the same thing
+  note(`${paymentName(audit(), fromId)} paid ${paymentName(audit(), toId)} ${formatCurrency(Math.round(cents))}`);
+  commit();
+  return null;
+}
+export function removePayment(id: string) {
+  const gone = (state.session.payments ?? []).find(p => p.id === id);
+  state.session.payments = (state.session.payments ?? []).filter(p => p.id !== id);
+  state.session.paid = {};
+  if (gone) note(`Removed a payment of ${formatCurrency(gone.cents)}`);
+  commit();
+}
+
 export function setNote(v: string) { state.session.note = v.slice(0, 240); commit(); }
 export function setFinalTtl(sec: number) { state.session.finalTtl = sec; commit(); }
 
@@ -120,8 +188,8 @@ export function setShare(share: SessionData['share']) {
 export function shareSnapshot() {
   const s = state.session;
   return {
-    name: s.name, defaultBuyIn: s.defaultBuyIn, expenseCents: s.expenseCents,
-    isEnded: s.isEnded, players: s.players, paid: s.paid, bills: s.bills ?? [], log: s.log ?? [], note: s.note ?? '', round: s.round === true
+    name: s.name, defaultBuyIn: s.defaultBuyIn, chipsPerBuyIn: s.chipsPerBuyIn, expenseCents: s.expenseCents,
+    isEnded: s.isEnded, players: s.players, paid: s.paid, bills: s.bills ?? [], log: s.log ?? [], note: s.note ?? '', round: s.round === true, payments: s.payments ?? []
   };
 }
 
@@ -138,11 +206,53 @@ export function setName(name: string) { state.session.name = name.trim().slice(0
 /** Returns false (and keeps the old unit) when the value is invalid. */
 export function setUnit(v: string): boolean {
   const n = parseBuyInUnit(v);
+  if (state.session.chipsPerBuyIn) return true; // in a chip-count game the buy-in value is set with the chips
   if (n !== null) state.session.defaultBuyIn = n;
   commit();
   return n !== null;
 }
-export function setExpense(v: string) { state.session.expenseCents = Math.max(0, toCents(v)); commit(); }
+export function setExpense(v: string) {
+  let cents = Math.max(0, toCents(v));
+  const rate = chipRate();
+  if (rate) cents = Math.round(cents / rate) * rate; // the rake is chips the house keeps: a whole number of chips
+  state.session.expenseCents = cents;
+  commit();
+}
+
+/** What one chip is worth in cents in this game, or null when the game is not a chip-count game. */
+export function chipRate(): number | null {
+  const s = state.session;
+  return s.chipsPerBuyIn ? chipRateCents(s.defaultBuyIn, s.chipsPerBuyIn) : null;
+}
+/** Chip counts for the open game (null when it is a plain dollar game). */
+export const chipInfo = () => {
+  const s = state.session;
+  return s.chipsPerBuyIn ? chipSummary(s.players, s.defaultBuyIn, s.chipsPerBuyIn, s.expenseCents) : null;
+};
+
+/**
+ * Sets up a chip-count game: how many chips each buy-in gives and what the buy-in is worth in real money.
+ * Returns an error message, or null when saved. Only possible before anyone has bought in.
+ */
+export function setupChips(chipsPerBuyIn: number, unitDollars: number): string | null {
+  const s = state.session;
+  const unit = parseBuyInUnit(unitDollars);
+  if (unit === null) return 'Enter what one buy-in is worth in real money, for example 10.';
+  if (!Number.isInteger(chipsPerBuyIn) || chipsPerBuyIn < 1) return 'Enter how many chips one buy-in gives, for example 40.';
+  if (chipsPerBuyIn > MAX_CHIPS_PER_BUYIN) return `Use at most ${MAX_CHIPS_PER_BUYIN.toLocaleString()} chips per buy-in.`;
+  if (chipRateCents(unit, chipsPerBuyIn) === null) {
+    const cents = toCents(unit);
+    const near = [...Array(chipsPerBuyIn + 40).keys()].map(i => i + 1).filter(n => cents % n === 0).sort((a, b) => Math.abs(a - chipsPerBuyIn) - Math.abs(b - chipsPerBuyIn)).slice(0, 3).sort((a, b) => a - b);
+    return `${formatCurrency(cents)} can’t be split into exactly ${chipsPerBuyIn} chips (a chip must be worth a whole number of cents). Try ${near.join(', ')} chips instead.`;
+  }
+  if (s.players.some(p => p.buyInCents > 0)) return 'Chips can only be changed before anyone has bought in.';
+  s.defaultBuyIn = unit;
+  s.chipsPerBuyIn = chipsPerBuyIn;
+  s.players.forEach(p => { p.cashOutChips = 0; p.cashOutCents = 0; });
+  s.expenseCents = 0;
+  commit();
+  return null;
+}
 
 /** Remember something that happened, so viewers can see the game moving (last MAX_LOG entries). */
 function note(m: string) {
@@ -150,22 +260,44 @@ function note(m: string) {
   s.log = [...(s.log ?? []), { t: Date.now(), m: m.slice(0, 80) }].slice(-MAX_LOG);
 }
 
-export function addPlayer(name: string, buyIns: number) {
-  const unit = toCents(state.session.defaultBuyIn);
-  state.session.players.push({
-    id: uid('p'), name: name.trim().slice(0, 40) || `Player ${state.session.players.length + 1}`,
-    buyInCents: Math.round(Math.max(0, buyIns) * unit), cashOutCents: 0
-  });
-  note(`${state.session.players[state.session.players.length - 1].name} joined`);
+/** A name must be typed, and must not already belong to another player (two Anns make "Ann pays Ann"). */
+export function checkPlayerName(name: string, ignoreId?: string): string | null {
+  const n = name.trim();
+  if (!n) return 'Type a name.';
+  const clash = state.session.players.find(p => p.id !== ignoreId && p.name.trim().toLowerCase() === n.toLowerCase());
+  return clash ? `There is already a player called ${clash.name}. Add a last name or initial.` : null;
+}
+
+/** Returns an error message, or null when the player was added. */
+export function addPlayer(name: string, buyIns: number): string | null {
+  const s = state.session;
+  const nameErr = checkPlayerName(name);
+  if (nameErr) return nameErr;
+  if (!Number.isFinite(buyIns) || buyIns <= 0) return 'Buy-ins must be more than 0 (for example 1 or 2).';
+  if (buyIns > 1000) return 'That is too many buy-ins.';
+  const unit = toCents(s.defaultBuyIn);
+  let buyInCents = Math.round(buyIns * unit);
+  const rate = chipRate();
+  if (rate && s.chipsPerBuyIn) {
+    // a chip game only hands out whole chips
+    const chips = buyIns * s.chipsPerBuyIn;
+    if (Math.abs(chips - Math.round(chips)) > 1e-9) return `${buyIns} buy-ins isn’t a whole number of chips (one buy-in is ${s.chipsPerBuyIn} chips). Use a count that gives whole chips.`;
+    buyInCents = Math.round(chips) * rate;
+  }
+  s.players.push({ id: uid('p'), name: name.trim().slice(0, 40), buyInCents, cashOutCents: 0, ...(rate ? { cashOutChips: 0 } : {}) });
+  note(`${s.players[s.players.length - 1].name} joined`);
   commit();
+  return null;
 }
 export function removePlayer(id: string) {
   const gone = state.session.players.find(p => p.id === id);
   // an expense this player paid stays: it is now paid by someone who is not in the list
   if (gone) note(`${gone.name} left the table`);
   if (gone) for (const b of state.session.bills ?? []) if (b.payerId === id) { delete b.payerId; b.guest = gone.name; }
-  for (const b of state.session.bills ?? []) if (b.sharedBy) { b.sharedBy = b.sharedBy.filter(x => x !== id); if (!b.sharedBy.length) delete b.sharedBy; }
+  dropEmptied(state.session.bills ?? [], b => { b.sharedBy = b.sharedBy!.filter(x => x !== id); });
   state.session.players = state.session.players.filter(p => p.id !== id);
+  state.session.payments = (state.session.payments ?? []).filter(p => p.fromId !== id && p.toId !== id);
+  state.session.paid = {}; // who pays whom changes when someone leaves
   commit();
 }
 
@@ -208,10 +340,22 @@ function pruneShares() {
   const s = state.session;
   const players = new Set(s.players.map(p => p.name.trim().toLowerCase()));
   const guests = new Set((s.bills ?? []).filter(b => !b.payerId && b.guest && !players.has(b.guest.trim().toLowerCase())).map(b => `guest:${b.guest!.trim().toLowerCase()}`));
-  for (const b of s.bills ?? []) if (b.sharedBy) {
-    b.sharedBy = b.sharedBy.filter(x => !x.startsWith('guest:') || guests.has(x));
-    if (!b.sharedBy.length) delete b.sharedBy;
+  dropEmptied(s.bills ?? [], b => { b.sharedBy = b.sharedBy!.filter(x => !x.startsWith('guest:') || guests.has(x) || players.has(x.slice('guest:'.length))); });
+}
+
+/**
+ * Runs `prune` on every bill that has a chosen list of sharers. A bill whose last sharer is gone has nobody left to
+ * split it, so it is removed (and logged) instead of silently turning into "shared by everyone".
+ */
+function dropEmptied(bills: Bill[], prune: (b: Bill) => void) {
+  const keep: Bill[] = [];
+  for (const b of bills) {
+    if (!b.sharedBy) { keep.push(b); continue; }
+    prune(b);
+    if (b.sharedBy.length) keep.push(b);
+    else note(`Removed expense “${b.label}”: nobody left to share it`);
   }
+  state.session.bills = keep;
 }
 
 export function removeBill(id: string) {
@@ -224,6 +368,17 @@ export function removeBill(id: string) {
 }
 export function updatePlayer(id: string, patch: Partial<Player>) {
   const p = state.session.players.find(x => x.id === id);
+  const rate = chipRate();
+  if (p && rate && patch.cashOutChips !== undefined) {
+    // chip-count game: the chips are what is typed, the money is always chips x chip value
+    const chips = safeChipCount(patch.cashOutChips);
+    if (chips !== (p.cashOutChips ?? 0)) note(`${p.name} returned ${chips} chips`);
+    p.cashOutChips = chips;
+    p.cashOutCents = chips * rate;
+    delete p.typedChips; // a fresh count replaces any earlier adjustment
+    commit();
+    return;
+  }
   if (p && patch.cashOutCents !== undefined && patch.cashOutCents !== p.cashOutCents) note(`${p.name} chips ${formatCurrency(patch.cashOutCents)}`);
   if (p) Object.assign(p, patch);
   commit();
@@ -238,7 +393,10 @@ export function rebuy(id: string, delta: number) {
 }
 
 export function applyReconcile(mode: ReconcileMode) {
-  state.session.players = reconcile(state.session.players, state.session.expenseCents, mode, state.session.defaultBuyIn);
+  const s = state.session;
+  s.players = s.chipsPerBuyIn
+    ? reconcileChips(s.players, s.expenseCents, mode, s.defaultBuyIn, s.chipsPerBuyIn)
+    : reconcile(s.players, s.expenseCents, mode, s.defaultBuyIn);
   commit();
 }
 
@@ -248,7 +406,7 @@ export function togglePaid(key: string) {
   const saved = state.saved.find(x => x.id === state.session.id);
   if (saved && !state.session.isDemo) {
     saved.paid = { ...state.session.paid };
-    state.storageOk = saveVault(state.saved) && state.storageOk;
+    writeVault();
   }
   commit();
 }
@@ -257,11 +415,12 @@ function snapshot(status: string): SavedSession {
   const s = state.session;
   return {
     id: s.id, name: s.name, timestamp: stamp(), status,
-    defaultBuyIn: s.defaultBuyIn, expenseCents: s.expenseCents,
+    defaultBuyIn: s.defaultBuyIn, chipsPerBuyIn: s.chipsPerBuyIn, expenseCents: s.expenseCents,
     players: s.players.map(p => ({ ...p })),
     paid: { ...s.paid },
     bills: (s.bills ?? []).map(b => ({ ...b })),
-    round: s.round === true
+    round: s.round === true,
+    payments: (s.payments ?? []).map(p => ({ ...p }))
   };
 }
 
@@ -271,9 +430,9 @@ export function saveToHistory(status = 'Saved Snapshot'): SavedSession | null {
   const snap = snapshot(status);
   const i = state.saved.findIndex(x => x.id === snap.id);
   if (i >= 0) state.saved[i] = snap; else state.saved.unshift(snap);
-  state.storageOk = saveVault(state.saved) && state.storageOk;
+  const ok = writeVault();
   commit();
-  return snap;
+  return ok ? snap : null; // null: nothing was stored (blocked or full)
 }
 
 /**
@@ -282,12 +441,19 @@ export function saveToHistory(status = 'Saved Snapshot'): SavedSession | null {
  * e.g. the expense pot is larger than everything that was bought in.
  */
 export function endSession(): boolean {
+  // nobody has handed anything back: settling now would invent winners and losers
+  const a0 = audit();
+  if (a0.totalBuyInCents > 0 && a0.totalPlayerCashOutCents === 0) return false;
   if (!audit().isBalanced) {
     const s = state.session;
-    const fixed = reconcile(s.players, s.expenseCents, 'proRataWinners', s.defaultBuyIn);
+    const fixed = s.chipsPerBuyIn
+      ? reconcileChips(s.players, s.expenseCents, 'proRataWinners', s.defaultBuyIn, s.chipsPerBuyIn)
+      : reconcile(s.players, s.expenseCents, 'proRataWinners', s.defaultBuyIn);
     // Only keep the adjustment if it actually balances; a refusal must not alter what the user typed.
     if (!solve(fixed, s.expenseCents, s.defaultBuyIn).isBalanced) return false;
+    const changed = fixed.filter((p, i) => p.cashOutCents !== s.players[i].cashOutCents).length;
     s.players = fixed;
+    note(`Balanced the table: adjusted ${changed} player${changed === 1 ? '' : 's'}`);
   }
   state.session.isEnded = true;
   note('Game settled');
@@ -308,8 +474,8 @@ export function loadSaved(id: string) {
   const s = state.saved.find(x => x.id === id);
   if (!s) return;
   replaceSession({
-    id: s.id, name: s.name, defaultBuyIn: s.defaultBuyIn, expenseCents: s.expenseCents,
-    isEnded: s.status.startsWith('Completed'), isDemo: false, players: s.players.map(p => ({ ...p })), paid: { ...(s.paid ?? {}) }, bills: (s.bills ?? []).map(b => ({ ...b })), round: s.round === true
+    id: s.id, name: s.name, defaultBuyIn: s.defaultBuyIn, chipsPerBuyIn: s.chipsPerBuyIn, expenseCents: s.expenseCents,
+    isEnded: s.status.startsWith('Completed'), isDemo: false, players: s.players.map(p => ({ ...p })), paid: { ...(s.paid ?? {}) }, bills: (s.bills ?? []).map(b => ({ ...b })), round: s.round === true, payments: (s.payments ?? []).map(p => ({ ...p }))
   });
   state.tab = 'table';
   commit();
@@ -317,12 +483,12 @@ export function loadSaved(id: string) {
 
 export function deleteSaved(id: string) {
   state.saved = state.saved.filter(x => x.id !== id);
-  state.storageOk = saveVault(state.saved) && state.storageOk;
+  writeVault();
   commit();
 }
 export function clearHistory() {
   state.saved = [];
-  state.storageOk = saveVault(state.saved) && state.storageOk;
+  writeVault();
   commit();
 }
 
@@ -338,14 +504,14 @@ export function importBackup(text: string): string | null {
     const known = new Set(state.saved.map(s => s.id));
     const added = parsed.sessions.filter(s => !known.has(s.id));
     state.saved = [...added, ...state.saved];
-    state.storageOk = saveVault(state.saved) && state.storageOk;
+    writeVault();
     commit();
     return added.length === 0 ? 'Those sessions are already in History' : `Imported ${added.length} session${added.length === 1 ? '' : 's'}`;
   }
   const s = parsed.session;
   replaceSession({
-    id: s.id, name: s.name, defaultBuyIn: s.defaultBuyIn, expenseCents: s.expenseCents,
-    isEnded: false, isDemo: false, players: s.players, paid: {}, bills: s.bills ?? [], round: s.round === true
+    id: s.id, name: s.name, defaultBuyIn: s.defaultBuyIn, chipsPerBuyIn: s.chipsPerBuyIn, expenseCents: s.expenseCents,
+    isEnded: false, isDemo: false, players: s.players, paid: {}, bills: s.bills ?? [], round: s.round === true, payments: (s.payments ?? []).map(p => ({ ...p }))
   });
   state.tab = 'table';
   commit();

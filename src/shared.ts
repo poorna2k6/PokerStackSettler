@@ -1,15 +1,19 @@
 // Types and validation shared by the app (host + viewer) and the /api/share function.
-import { sanitizeBills, sanitizeLog, sanitizeBuyIn, sanitizePaid, sanitizePlayers, safeCents, type Bill, type LogEntry, type Player } from './engine';
+import { sanitizeBills, sanitizePayments, sanitizeChipsPerBuyIn, sanitizeLog, sanitizeBuyIn, sanitizePaid, sanitizePlayers, safeCents, type Bill, type LogEntry, type Payment, type Player } from './engine';
 
 export interface SharedSnapshot {
   name: string;
   defaultBuyIn: number;
+  /** chips per buy-in in a chip-count game */
+  chipsPerBuyIn?: number;
   expenseCents: number;
   isEnded: boolean;
   players: Player[];
   paid: Record<string, boolean>;
   bills?: Bill[];
   log?: LogEntry[];
+  /** payments already made between people (partial or full) */
+  payments?: Payment[];
   /** a message from the host to everyone watching */
   note?: string;
   /** transfers are rounded to whole dollars */
@@ -72,12 +76,14 @@ export function sanitizeSnapshot(raw: unknown, now = Date.now()): SharedSnapshot
   return {
     name: String(typeof o.name === 'string' ? o.name : 'Poker Session').trim().slice(0, 80) || 'Poker Session',
     defaultBuyIn: sanitizeBuyIn(o.defaultBuyIn),
+    chipsPerBuyIn: sanitizeChipsPerBuyIn(o.chipsPerBuyIn, sanitizeBuyIn(o.defaultBuyIn)),
     expenseCents: safeCents(o.expenseCents),
     isEnded: o.isEnded === true,
     players: sanitizePlayers(o.players),
     paid: sanitizePaid(o.paid),
     bills: sanitizeBills(o.bills),
     log: sanitizeLog(o.log),
+    payments: sanitizePayments(o.payments),
     note: typeof o.note === 'string' ? o.note.trim().slice(0, MAX_NOTE) : '',
     round: o.round === true,
     updatedAt: now

@@ -1,5 +1,5 @@
 import { normalizeCode } from './shared';
-import { sanitizeBills, sanitizeLog, sanitizeBuyIn, sanitizePaid, sanitizePlayers, sanitizeSaved, toCents, uniqueSessionIds, type SavedSession, type SessionData } from './engine';
+import { sanitizeBills, sanitizePayments, sanitizeChipsPerBuyIn, sanitizeLog, sanitizeBuyIn, sanitizePaid, sanitizePlayers, sanitizeSaved, toCents, uniqueSessionIds, type SavedSession, type SessionData } from './engine';
 
 const VAULT_KEY = 'stacksettle_pro_vault_v2';
 const LIVE_KEY = 'stacksettle_live_autosave_v1';
@@ -48,7 +48,8 @@ export function loadLive(): SessionData | null {
   const o = read(LIVE_KEY) as Record<string, unknown> | null;
   if (!o || typeof o !== 'object') return null;
   const players = sanitizePlayers(o.players);
-  if (players.length === 0) return null;
+  // a real game that is set up but has no players yet is kept; only an empty old/demo blob is ignored
+  if (players.length === 0 && o.isDemo !== false) return null;
   const legacyExpense = o.expenseDollars !== undefined ? toCents(o.expenseDollars) : 0;
   const expenseCents = o.expenseCents !== undefined ? Math.max(0, Math.round(Number(o.expenseCents)) || 0) : legacyExpense;
   const paid = sanitizePaid(o.paid);
@@ -56,6 +57,7 @@ export function loadLive(): SessionData | null {
     id: typeof o.sessionId === 'string' ? o.sessionId : typeof o.id === 'string' ? o.id : 'sess_live',
     name: String(o.sessionName ?? o.name ?? 'Poker Session').slice(0, 80),
     defaultBuyIn: sanitizeBuyIn(o.defaultBuyIn),
+    chipsPerBuyIn: sanitizeChipsPerBuyIn(o.chipsPerBuyIn, sanitizeBuyIn(o.defaultBuyIn)),
     expenseCents,
     isEnded: o.isEnded === true,
     isDemo: o.isDemo === true,
@@ -64,6 +66,7 @@ export function loadLive(): SessionData | null {
     paid,
     bills: sanitizeBills(o.bills),
     log: sanitizeLog(o.log),
+    payments: sanitizePayments(o.payments),
     note: typeof o.note === 'string' ? o.note.slice(0, 240) : '',
     round: o.round === true,
     finalTtl: typeof o.finalTtl === 'number' ? o.finalTtl : undefined
@@ -72,8 +75,8 @@ export function loadLive(): SessionData | null {
 
 export const saveLive = (s: SessionData) =>
   write(LIVE_KEY, {
-    id: s.id, name: s.name, defaultBuyIn: s.defaultBuyIn, expenseCents: s.expenseCents,
-    isEnded: s.isEnded, isDemo: s.isDemo === true, share: s.share, players: s.players, paid: s.paid, bills: s.bills ?? [], log: s.log ?? [], note: s.note ?? '', finalTtl: s.finalTtl, round: s.round === true
+    id: s.id, name: s.name, defaultBuyIn: s.defaultBuyIn, chipsPerBuyIn: s.chipsPerBuyIn, expenseCents: s.expenseCents,
+    isEnded: s.isEnded, isDemo: s.isDemo === true, share: s.share, players: s.players, paid: s.paid, bills: s.bills ?? [], log: s.log ?? [], note: s.note ?? '', finalTtl: s.finalTtl, round: s.round === true, payments: s.payments ?? []
   });
 
 export function loadVault(): SavedSession[] {

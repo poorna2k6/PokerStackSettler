@@ -5,6 +5,10 @@ export interface Player {
   name: string;
   buyInCents: number;
   cashOutCents: number;
+  /** chips the player handed back (only in chip-count games; cashOutCents is then chips x chip value) */
+  cashOutChips?: number;
+  /** what the player really handed back, kept when the app had to adjust the count to balance the table */
+  typedChips?: number;
 }
 
 export interface Transfer {
@@ -27,6 +31,11 @@ export interface AuditPlayer extends Player {
   paidCents: number;
   /** what they actually settle: poker result + what they paid - their share */
   finalCents: number;
+  /** money they have already handed to others / received from others since settling (see Payment) */
+  paidOutCents: number;
+  receivedCents: number;
+  /** what is still to come after those payments: positive = still owed to them, negative = they still owe */
+  remainingCents: number;
 }
 
 /** Someone who is not playing but paid for an extra expense (pizza guy, a friend who ran to the shop). */
@@ -37,6 +46,41 @@ export interface AuditGuest {
   /** their share of expenses they were ticked on (a guest who ate too) */
   shareCents: number;
   finalCents: number;
+  paidOutCents: number;
+  receivedCents: number;
+  remainingCents: number;
+}
+
+/** Money one person already handed to another to settle up (a part payment or a full one). */
+export interface Payment {
+  id: string;
+  fromId: string;
+  toId: string;
+  cents: number;
+  /** when it was recorded (ms since epoch) */
+  t: number;
+}
+export const MAX_PAYMENTS = 60;
+export const MAX_PAYMENT_CENTS = 10_000_000;
+
+export function sanitizePayments(raw: unknown): Payment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: Payment[] = [];
+  const seen = new Set<string>();
+  for (const r of raw) {
+    if (out.length >= MAX_PAYMENTS) break;
+    if (!r || typeof r !== 'object') continue;
+    const o = r as Record<string, unknown>;
+    const cents = Math.round(Number(o.cents));
+    const fromId = typeof o.fromId === 'string' ? o.fromId.slice(0, 120) : '';
+    const toId = typeof o.toId === 'string' ? o.toId.slice(0, 120) : '';
+    if (!Number.isFinite(cents) || cents <= 0 || cents > MAX_PAYMENT_CENTS || !fromId || !toId || fromId === toId) continue;
+    let id = typeof o.id === 'string' && o.id ? o.id.slice(0, 64) : `pay_${out.length}`;
+    while (seen.has(id)) id += '_';
+    seen.add(id);
+    out.push({ id, fromId, toId, cents, t: Number.isFinite(Number(o.t)) ? Math.round(Number(o.t)) : 0 });
+  }
+  return out;
 }
 
 /** An extra expense for the evening (food, drinks…), split equally between everyone who played. */
@@ -88,7 +132,14 @@ export const GUEST_PREFIX = 'guest:';
  */
 export function toCents(val: unknown): number {
   const str = typeof val === 'number' ? (Number.isFinite(val) ? String(val) : '') : String(val ?? '');
-  const m = /^(-?)(\d*)(?:\.(\d*))?$/.exec(str.replace(/[$,\s]/g, ''));
+  // A comma is either a thousands separator (1,234.50) or a decimal comma (10,50); anything else is not guessed at.
+  let t = str.replace(/[$\s]/g, '');
+  if (t.includes(',')) {
+    if (/^-?\d{1,3}(,\d{3})+(\.\d*)?$/.test(t)) t = t.replace(/,/g, '');
+    else if (/^-?\d+,\d{1,2}$/.test(t)) t = t.replace(',', '.');
+    else return 0;
+  }
+  const m = /^(-?)(\d*)(?:\.(\d*))?$/.exec(t);
   if (!m || (m[2] === '' && !m[3])) return 0;
   const whole = Number(m[2] || '0');
   const frac = (m[3] ?? '').padEnd(3, '0');
@@ -99,6 +150,59 @@ export function toCents(val: unknown): number {
 }
 
 /** "$100", "$1.50", "$0.25" */
+export const MAX_CHIPS_PER_BUYIN = 100000;
+export const MAX_CHIP_COUNT = 1_000_000_000;
+
+/**
+ * What one chip is worth in whole cents, or null when the chips do not divide the buy-in evenly (for example
+ * $10 over 30 chips is 33.33 cents). Whole cents keep every payout exact: no rounding anywhere.
+ */
+export function chipRateCents(unitDollars: number, chipsPerBuyIn: number): number | null {
+  const unit = toCents(unitDollars);
+  if (!Number.isInteger(chipsPerBuyIn) || chipsPerBuyIn < 1 || chipsPerBuyIn > MAX_CHIPS_PER_BUYIN) return null;
+  return unit > 0 && unit % chipsPerBuyIn === 0 ? unit / chipsPerBuyIn : null;
+}
+
+export function sanitizeChipsPerBuyIn(v: unknown, unitDollars?: number): number | undefined {
+  // only a real number (not true / [40] / '40abc'), and, when the buy-in is known, one that gives a whole-cent chip
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d{1,6}$/.test(v) ? Number(v) : NaN;
+  if (!(Number.isInteger(n) && n >= 1 && n <= MAX_CHIPS_PER_BUYIN)) return undefined;
+  return unitDollars !== undefined && chipRateCents(unitDollars, n) === null ? undefined : n;
+}
+
+export const safeChipCount = (v: unknown): number => {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? Math.min(MAX_CHIP_COUNT, Math.max(0, Math.round(n))) : 0;
+};
+
+export interface ChipLine { id: string; name: string; issued: number; returned: number; buyInCents: number; valueCents: number; netCents: number }
+export interface ChipSummary {
+  rateCents: number;
+  perBuyIn: number;
+  lines: ChipLine[];
+  issued: number;
+  returned: number;
+  /** chips the house keeps (rake) */
+  rakeChips: number;
+  /** returned + rake - issued: 0 when every chip is accounted for; negative = chips missing */
+  diff: number;
+}
+
+/** Chip counts for a chip-count game: how many chips each player was given and handed back, and what that is worth. */
+export function chipSummary(players: Player[], unitDollars: number, perBuyIn: number, rakeCents = 0): ChipSummary | null {
+  const rate = chipRateCents(unitDollars, perBuyIn);
+  if (rate === null) return null;
+  const lines = players.map(p => {
+    const issued = Math.round(Math.max(0, p.buyInCents) / rate);
+    const returned = p.cashOutChips !== undefined ? safeChipCount(p.cashOutChips) : Math.round(Math.max(0, p.cashOutCents) / rate);
+    return { id: p.id, name: p.name, issued, returned, buyInCents: Math.max(0, p.buyInCents), valueCents: returned * rate, netCents: returned * rate - Math.max(0, p.buyInCents) };
+  });
+  const issued = lines.reduce((a, l) => a + l.issued, 0);
+  const returned = lines.reduce((a, l) => a + l.returned, 0);
+  const rakeChips = Math.round(Math.max(0, rakeCents) / rate);
+  return { rateCents: rate, perBuyIn, lines, issued, returned, rakeChips, diff: returned + rakeChips - issued };
+}
+
 export function formatUnit(dollars: number): string {
   const digits = Number.isInteger(dollars) ? 0 : 2;
   return `$${dollars.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
@@ -250,7 +354,8 @@ export function solve(
   expenseCents = 0,
   stdBuyInDollars = 100,
   bills: Bill[] = [],
-  roundPayments = false
+  roundPayments = false,
+  payments: Payment[] = []
 ): Audit {
   const unit = unitCentsFor(stdBuyInDollars);
   const clean: AuditPlayer[] = players.map(p => {
@@ -265,7 +370,10 @@ export function solve(
       netCents: co - bi,
       shareCents: 0,
       paidCents: 0,
-      finalCents: co - bi
+      finalCents: co - bi,
+      paidOutCents: 0,
+      receivedCents: 0,
+      remainingCents: co - bi
     };
   });
 
@@ -281,20 +389,21 @@ export function solve(
     if (player) { player.paidCents += cents; continue; }
     const name = cleanName(b.guest || 'Someone else');
     const key = name.toLowerCase();
-    const g = guestMap.get(key) ?? { id: `${GUEST_PREFIX}${key}`, name, paidCents: 0, shareCents: 0, finalCents: 0 };
+    const g = guestMap.get(key) ?? { id: `${GUEST_PREFIX}${key}`, name, paidCents: 0, shareCents: 0, finalCents: 0, paidOutCents: 0, receivedCents: 0, remainingCents: 0 };
     g.paidCents += cents;
     guestMap.set(key, g);
   }
   const guests = [...guestMap.values()];
   // Bills shared by everyone are pooled and split together; a bill with a chosen list is split between just those people.
-  const people: { id: string; add: (c: number) => void }[] = [
-    ...clean.map(p => ({ id: p.id, add: (c: number) => { p.shareCents += c; } })),
+  // a player who has the same name as a guest IS that guest (e.g. added later), so the guest's old id still counts for them
+  const people: { id: string; alias?: string; add: (c: number) => void }[] = [
+    ...clean.map(p => ({ id: p.id, alias: `${GUEST_PREFIX}${p.name.trim().toLowerCase()}`, add: (c: number) => { p.shareCents += c; } })),
     ...guests.map(g => ({ id: g.id, add: (c: number) => { g.shareCents += c; } }))
   ];
   let pooled = 0;
   for (const b of validBills) {
     const cents = Math.round(b.cents);
-    const chosen = b.sharedBy?.length ? people.filter(x => b.sharedBy!.includes(x.id)) : [];
+    const chosen = b.sharedBy?.length ? people.filter(x => b.sharedBy!.includes(x.id) || (x.alias !== undefined && b.sharedBy!.includes(x.alias))) : [];
     if (chosen.length === 0) { pooled += cents; continue; }
     splitEvenly(cents, chosen.length).forEach((c, i) => chosen[i].add(c));
   }
@@ -316,6 +425,24 @@ export function solve(
   if (validExpense > 0) {
     nodes.push({ id: HOUSE_ID, name: 'House / Expense Pot', net: validExpense, isHouse: true });
   }
+  // Payments already made: the person who paid owes that much less, the person who received is owed that much less.
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const holder = new Map<string, { paidOutCents: number; receivedCents: number }>([...clean, ...guests].map(x => [x.id, x]));
+  // a person known as a guest who later joined as a player is the same person
+  const playerByName = new Map(clean.map(p => [`${GUEST_PREFIX}${p.name.trim().toLowerCase()}`, p.id]));
+  const resolveId = (id: string) => (byId.has(id) ? id : playerByName.get(id) ?? id);
+  for (const pay of payments) {
+    const fromId = resolveId(pay.fromId);
+    const toId = resolveId(pay.toId);
+    const from = byId.get(fromId);
+    const to = byId.get(toId);
+    if (!from || !to || !(pay.cents > 0) || from === to) continue;
+    from.net += pay.cents;
+    to.net -= pay.cents;
+    const hf = holder.get(fromId); if (hf) hf.paidOutCents += pay.cents;
+    const ht = holder.get(toId); if (ht) ht.receivedCents += pay.cents;
+  }
+  for (const x of [...clean, ...guests]) x.remainingCents = byId.get(x.id)?.net ?? x.finalCents;
   if (roundPayments && isBalancedChips(clean, validExpense)) {
     const r = roundToDollars(nodes.map(n => n.net));
     nodes.forEach((n, i) => { n.net = r[i]; });
@@ -334,6 +461,24 @@ export function solve(
     isBalanced: discrepancyCents === 0,
     transfers: settleNodes(nodes)
   };
+}
+
+/**
+ * The chip fixes for a chip-count game: the same pro-rata / equal / top-winner rules, but applied to chip COUNTS, so
+ * every player still ends up with a whole number of chips and exact money (chips x chip value).
+ */
+export function reconcileChips(players: Player[], rakeCents: number, mode: ReconcileMode, unitDollars: number, perBuyIn: number): Player[] {
+  const sum = chipSummary(players, unitDollars, perBuyIn, rakeCents);
+  if (!sum || sum.diff === 0) return players;
+  const pseudo: Player[] = sum.lines.map(l => ({ id: l.id, name: l.name, buyInCents: l.issued, cashOutCents: l.returned }));
+  const fixed = reconcile(pseudo, sum.rakeChips, mode, 1);
+  return players.map((p, i) => ({
+    ...p,
+    // remember what was really typed, so the adjustment is never hidden from the player
+    ...(fixed[i].cashOutCents !== sum.lines[i].returned ? { typedChips: p.typedChips ?? sum.lines[i].returned } : {}),
+    cashOutChips: fixed[i].cashOutCents,
+    cashOutCents: fixed[i].cashOutCents * sum.rateCents
+  }));
 }
 
 /** Returns new players whose cash-outs add up to buy-ins minus the expense pot. */
@@ -364,7 +509,8 @@ export function reconcile(
       const b = cloned[best].cashOutCents - cloned[best].buyInCents;
       if (a > b) best = i;
     }
-    need -= apply(cloned[best], need);
+    // nobody ahead: handing everything to a player who is not a winner would invent a winner, so fall through to the equal split
+    if (cloned[best].cashOutCents - cloned[best].buyInCents > 0) need -= apply(cloned[best], need);
   } else if (mode === 'proRataWinners') {
     const winners = cloned.filter(p => p.cashOutCents - p.buyInCents > 0);
     const totalWin = winners.reduce((a, w) => a + (w.cashOutCents - w.buyInCents), 0);
@@ -385,14 +531,11 @@ export function reconcile(
   while (need !== 0 && guard++ < 50) {
     const eligible = need > 0 ? cloned : cloned.filter(p => p.cashOutCents > 0);
     if (eligible.length === 0) break;
-    const base = Math.trunc(need / eligible.length) || (need > 0 ? 1 : -1);
+    // everyone gets the same whole share; the leftover units go one each to the first few, never all to one player
+    const per = Math.trunc(need / eligible.length);
+    const left = need - per * eligible.length;
     let used = 0;
-    eligible.forEach((p, i) => {
-      const rem = need - used;
-      if (rem === 0) return;
-      const share = i === eligible.length - 1 ? rem : base;
-      used += apply(p, Math.abs(share) > Math.abs(rem) ? rem : share);
-    });
+    eligible.forEach((p, i) => { used += apply(p, per + (i < Math.abs(left) ? Math.sign(left) : 0)); });
     need -= used;
   }
   return cloned;
@@ -424,7 +567,9 @@ export function sanitizePlayers(raw: unknown): Player[] {
       id,
       name: cleanName(o.name),
       buyInCents: safeCents(o.buyInCents),
-      cashOutCents: safeCents(o.cashOutCents)
+      cashOutCents: safeCents(o.cashOutCents),
+      ...(o.cashOutChips !== undefined ? { cashOutChips: safeChipCount(o.cashOutChips) } : {}),
+      ...(o.typedChips !== undefined ? { typedChips: safeChipCount(o.typedChips) } : {})
     });
   });
   return out;
@@ -467,6 +612,8 @@ export function sanitizeBills(raw: unknown): Bill[] {
 }
 
 export interface SessionData {
+  /** chips handed out per buy-in; set at the start of a chip-count game */
+  chipsPerBuyIn?: number;
   id: string;
   name: string;
   defaultBuyIn: number;
@@ -482,6 +629,8 @@ export interface SessionData {
   bills?: Bill[];
   /** the last few things that happened at the table, newest last (shown to viewers) */
   log?: LogEntry[];
+  /** payments already made between people to settle up (partial or full) */
+  payments?: Payment[];
   /** round who-pays-whom amounts to whole dollars */
   round?: boolean;
   /** a message from the host to everyone watching the live link */
@@ -506,6 +655,7 @@ export function sanitizeLog(raw: unknown): LogEntry[] {
 }
 
 export interface SavedSession {
+  chipsPerBuyIn?: number;
   id: string;
   name: string;
   timestamp: string;
@@ -517,6 +667,7 @@ export interface SavedSession {
   paid?: Record<string, boolean>;
   bills?: Bill[];
   round?: boolean;
+  payments?: Payment[];
 }
 
 export const MIN_UNIT = 0.01;
@@ -553,12 +704,14 @@ export function sanitizeSaved(raw: unknown): SavedSession | null {
     name: String(o.name ?? 'Restored Session').slice(0, 80),
     timestamp: String(o.timestamp ?? '').slice(0, 32),
     status: String(o.status ?? 'Saved Snapshot').slice(0, 40),
+    chipsPerBuyIn: sanitizeChipsPerBuyIn(o.chipsPerBuyIn, sanitizeBuyIn(o.defaultBuyIn)),
     defaultBuyIn: sanitizeBuyIn(o.defaultBuyIn),
     expenseCents: safeCents(o.expenseCents),
     players,
     paid: sanitizePaid(o.paid),
     bills: sanitizeBills(o.bills),
-    round: o.round === true
+    round: o.round === true,
+    payments: sanitizePayments(o.payments)
   };
 }
 
@@ -596,15 +749,31 @@ export function parseBackup(text: string): ParsedBackup | null {
   return session ? { kind: 'session', session } : null;
 }
 
+/** True when both people in a payment are still on this game (a payment to someone who is gone does not count). */
+export function paymentCounts(audit: Audit, p: Payment): boolean {
+  const known = (id: string) =>
+    (id === HOUSE_ID && audit.expenseCents > 0) || audit.players.some(x => x.id === id) || audit.guests.some(g => g.id === id) ||
+    (id.startsWith(GUEST_PREFIX) && audit.players.some(x => `${GUEST_PREFIX}${x.name.trim().toLowerCase()}` === id));
+  return known(p.fromId) && known(p.toId);
+}
+
+/** The name to show for a person in a payment: a player, a guest, or the house. */
+export function paymentName(audit: Audit, id: string): string {
+  if (id === HOUSE_ID) return 'House';
+  return audit.players.find(p => p.id === id)?.name ?? audit.guests.find(g => g.id === id)?.name
+    ?? (id.startsWith(GUEST_PREFIX) ? audit.players.find(p => `${GUEST_PREFIX}${p.name.trim().toLowerCase()}` === id)?.name ?? id.slice(GUEST_PREFIX.length) : 'Someone');
+}
+
 export function buildNotepad(s: SavedSession | (SessionData & { timestamp?: string; status?: string })): string {
   const expense = 'expenseCents' in s ? s.expenseCents : 0;
-  const audit = solve(s.players, expense, s.defaultBuyIn, s.bills ?? [], 'round' in s && s.round === true);
+  const audit = solve(s.players, expense, s.defaultBuyIn, s.bills ?? [], 'round' in s && s.round === true, s.payments ?? []);
   const stamp =
     ('timestamp' in s && s.timestamp) || new Date().toISOString().slice(0, 16).replace('T', ' ');
   const status =
     ('status' in s && s.status) || ('isEnded' in s && s.isEnded ? 'Completed & Settled' : 'Live Auto-Saved');
   const bar = '='.repeat(64);
   const dash = '-'.repeat(64);
+  const chips = s.chipsPerBuyIn ? chipSummary(s.players, s.defaultBuyIn, s.chipsPerBuyIn, expense) : null;
 
   const lines = [
     bar,
@@ -614,6 +783,7 @@ export function buildNotepad(s: SavedSession | (SessionData & { timestamp?: stri
     `Saved Timestamp: ${stamp}`,
     `Session Status : ${status}`,
     `1 Buy-In Unit  : ${formatUnit(s.defaultBuyIn)}`,
+    ...(chips ? [`Chips          : ${chips.perBuyIn} chips per buy-in; 1 chip = ${formatCurrency(chips.rateCents)}`] : []),
     ...(audit.expenseCents > 0 ? [`Rake / Expense: ${formatCurrency(audit.expenseCents)} (paid to House / Expense Pot)`] : []),
     `Total Table Pot: ${formatCurrency(audit.totalBuyInCents)} (${formatBuyInCount(audit.totalBuyInCount)} across ${audit.players.length} players)`,
     `Table Balance  : ${audit.isBalanced ? 'BALANCED' : 'DISCREPANCY ' + formatCurrency(audit.discrepancyCents, true)}`,
@@ -644,7 +814,16 @@ export function buildNotepad(s: SavedSession | (SessionData & { timestamp?: stri
     audit.players.forEach(p => lines.push([p.name.slice(0, 19).padEnd(20), formatCurrency(p.netCents, true).padStart(9), formatCurrency(p.paidCents).padStart(9), formatCurrency(-p.shareCents).padStart(9), formatCurrency(p.finalCents, true).padStart(9)].join(' ')));
     audit.guests.forEach(g => lines.push([`${g.name.slice(0, 15)} (guest)`.padEnd(20), ''.padStart(9), formatCurrency(g.paidCents).padStart(9), formatCurrency(-g.shareCents).padStart(9), formatCurrency(g.finalCents, true).padStart(9)].join(' ')));
   }
-  lines.push(dash, `2. WHO PAYS WHOM (${audit.transfers.length} transfers)`, dash);
+  if (chips) {
+    lines.push(dash, 'CHIPS HANDED BACK', dash);
+    chips.lines.forEach(l => lines.push(`${l.name.slice(0, 19).padEnd(20)} had ${String(l.issued).padStart(6)} chips, returned ${String(l.returned).padStart(6)} chips = ${formatCurrency(l.valueCents)} (net ${formatCurrency(l.netCents, true)})`));
+    lines.push(`Total: ${chips.issued} chips given out, ${chips.returned}${chips.rakeChips ? ` + ${chips.rakeChips} rake` : ''} chips returned${chips.diff ? ` (${chips.diff > 0 ? chips.diff + ' too many' : -chips.diff + ' missing'})` : ' — all accounted for'}`);
+  }
+  if ((s.payments ?? []).length) {
+    lines.push(dash, 'PAYMENTS ALREADY MADE', dash);
+    for (const p of s.payments ?? []) lines.push(`- ${paymentName(audit, p.fromId)} paid ${paymentName(audit, p.toId)}: ${formatCurrency(p.cents)}`);
+  }
+  lines.push(dash, `2. WHO PAYS WHOM (${audit.transfers.length} transfers still to pay)`, dash);
   if (audit.transfers.length === 0) lines.push('* No payments needed.');
   audit.transfers.forEach((t, i) =>
     lines.push(`${i + 1}. ${t.fromName} ---> ${t.toName}: ${formatCurrency(t.amountCents)}`)
@@ -654,9 +833,11 @@ export function buildNotepad(s: SavedSession | (SessionData & { timestamp?: stri
     name: s.name,
     defaultBuyIn: s.defaultBuyIn,
     expenseCents: expense,
+    chipsPerBuyIn: s.chipsPerBuyIn,
     players: s.players,
     bills: s.bills ?? [],
-    round: 'round' in s && s.round === true
+    round: 'round' in s && s.round === true,
+    payments: s.payments ?? []
   });
   lines.push(bar, 'MACHINE RESTORE PAYLOAD (keep this line to restore into the app):', MARKER + payload, bar);
   return lines.join('\n');
@@ -665,9 +846,16 @@ export function buildNotepad(s: SavedSession | (SessionData & { timestamp?: stri
 export function buildReceipt(
   name: string,
   audit: Audit,
-  paid: Record<string, boolean>
+  paid: Record<string, boolean>,
+  chips?: ChipSummary | null,
+  payments: Payment[] = []
 ): string {
   const lines = [`♠️ ${name} — Final Settlement`, ''];
+  if (payments.length) {
+    lines.push('Already paid:');
+    payments.forEach(p => lines.push(`✅ ${paymentName(audit, p.fromId)} ➡️ ${paymentName(audit, p.toId)}: ${formatCurrency(p.cents)}`));
+    lines.push('', 'Still to pay:');
+  }
   if (audit.transfers.length === 0) lines.push('No payments needed.');
   audit.transfers.forEach(t =>
     lines.push(`${paid[paidKey(t.id, t.amountCents)] ? '✅' : '⬜'} ${t.fromName} ➡️ ${t.toName}: ${formatCurrency(t.amountCents)}`)
@@ -676,7 +864,7 @@ export function buildReceipt(
   [...audit.players]
     .sort((a, b) => b.netCents - a.netCents)
     .forEach(p =>
-      lines.push(`• ${p.name} [${formatBuyInCount(p.buyInCount)}]: ${formatCurrency(p.netCents, true)}${audit.billsTotalCents > 0 ? ` → ${formatCurrency(p.finalCents, true)} after food & drinks` : ''}`)
+      lines.push(`• ${p.name} [${formatBuyInCount(p.buyInCount)}]: ${chips ? `${chips.lines.find(l => l.id === p.id)?.returned ?? 0} chips back = ${formatCurrency(p.cashOutCents)} → ` : ''}${formatCurrency(p.netCents, true)}${audit.billsTotalCents > 0 ? ` → ${formatCurrency(p.finalCents, true)} after food & drinks` : ''}`)
     );
   audit.guests.forEach(g => lines.push(`• ${g.name} (not playing, food & drinks): ${formatCurrency(g.finalCents, true)}`));
   return lines.join('\n');
@@ -691,7 +879,8 @@ export interface LeaderRow {
 
 export function leaderboard(sessions: SavedSession[]): LeaderRow[] {
   const map = new Map<string, LeaderRow>();
-  for (const s of sessions) {
+  // only finished games count: a mid-game snapshot with no chips entered yet would look like a loss for everyone
+  for (const s of sessions.filter(x => x.status.startsWith('Completed'))) {
     for (const p of s.players) {
       const key = p.name.trim().toLowerCase();
       const row = map.get(key) ?? { name: p.name, sessions: 0, netCents: 0, buyInCents: 0 };

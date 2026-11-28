@@ -3,7 +3,7 @@
 import { h, openSheet, toast } from './dom';
 import { openHandsSheet } from './hands';
 import { drawSettlement, sharePicture } from './picture';
-import { formatBuyInCount, formatCurrency, formatUnit, paidKey, solve } from './engine';
+import { chipSummary, formatBuyInCount, formatCurrency, formatUnit, paidKey, paymentName, solve, type ChipSummary } from './engine';
 import { makeHostKey } from './keys';
 import { formatCode, normalizeCode, type PublicOffer, type SharedSnapshot } from './shared';
 import { THEMES, loadTheme } from './storage';
@@ -29,6 +29,7 @@ export function mountViewer(rawCode: string) {
   let failures = 0;
   let miss404 = 0;
   let goneRetries = 0;
+  let clockSkew = 0; // server time minus this phone's time, from the response's Date header
   let goneReason: 'stopped' | 'expired_or_unknown' = 'expired_or_unknown';
   let timer: number | undefined;
   // The shared link opens on the oval table; the viewer can switch to the list. In memory only: a viewer
@@ -36,6 +37,9 @@ export function mountViewer(rawCode: string) {
   let view: 'table' | 'list' = 'table';
   let statusEl: HTMLElement | null = null;
   let freshEl: HTMLElement | null = null;
+  let chips: ChipSummary | null = null; // chip counts of a chip-count game (null for a plain dollar game)
+  const chipsOf = (id: string) => chips?.lines.find(l => l.id === id);
+  const chipsWord = (n: number) => `${n.toLocaleString('en-US')} chip${n === 1 ? '' : 's'}`;
   let claims: string[] = []; // "I paid" requests waiting for the host (from the server)
   let validUntil: number | undefined;
   let lastChangeAt = Date.now(); // when this page last saw the table change (drives the slower polling)
@@ -116,7 +120,7 @@ export function mountViewer(rawCode: string) {
     if (!o || o.kind !== 'seat' || !snap) return null;
     const name = snap.players.find(p => p.id === o.playerId)?.name ?? 'a player';
     const mine = readClaim() !== null;
-    if (o.status === 'claimed') {
+    if (o.status === 'claimed' || mine) {
       return h('div', { class: 'offer-card', attrs: { role: 'status' } },
         h('strong', { text: mine ? '⏳ Waiting for the host to confirm…' : `${name} accepted — waiting for the host.` }));
     }
@@ -136,18 +140,19 @@ export function mountViewer(rawCode: string) {
       const stopped = goneReason === 'stopped';
       return [
         group(h('div', { class: 'row empty', attrs: { role: 'alert' } }, h('span', {
-          text: stopped ? 'The host stopped sharing this table.' : 'Can’t find this table right now — waiting for the host to reconnect. If it doesn’t come back, ask the host for a new link.'
+          text: stopped ? 'The host stopped sharing this table.' : 'We can’t find this table. If you typed the code, check it. Otherwise the host may reconnect in a moment — this page keeps trying. If it doesn’t come back, ask the host for a new link.'
         }))),
         h('button', { class: 'btn tinted block slim', text: 'Try again', on: { click: () => { phase = 'loading'; miss404 = 0; render(); void poll(); } } })
       ];
     }
     if (phase === 'unavailable' && !snap) {
-      return [group(h('div', { class: 'row empty', attrs: { role: 'alert' } }, h('span', { text: 'Live sharing isn’t available right now — the server’s storage isn’t set up. Please tell the host.' })))];
+      return [group(h('div', { class: 'row empty', attrs: { role: 'alert' } }, h('span', { text: 'Live sharing isn’t working right now. Please tell the host.' })))];
     }
     if (!snap) {
       return [group(h('div', { class: 'row empty' }, h('span', { text: phase === 'offline' ? 'Can’t reach the server — retrying…' : 'Loading the table…' })))];
     }
-    const a = solve(snap.players, snap.expenseCents, snap.defaultBuyIn, snap.bills ?? [], snap.round === true);
+    const a = solve(snap.players, snap.expenseCents, snap.defaultBuyIn, snap.bills ?? [], snap.round === true, snap.payments ?? []);
+    chips = snap.chipsPerBuyIn ? chipSummary(snap.players, snap.defaultBuyIn, snap.chipsPerBuyIn, snap.expenseCents) : null;
     const out: Node[] = [
       h('div', { class: 'demo-card view-only' },
         h('div', { class: 'grow' }, h('strong', { text: '👀 View only' }), h('span', { class: 'small', text: ' — only the host can make changes' })))
@@ -158,8 +163,10 @@ export function mountViewer(rawCode: string) {
     out.push(h('button', { class: 'btn tinted block slim', text: '🃏 New to poker? How hands rank', on: { click: openHandsSheet } }));
     out.push(h('div', { class: 'kpis' },
       kpi('Players', String(a.players.length)),
-      kpi('Pot', formatCurrency(a.totalBuyInCents), `${a.totalBuyInCount} buy-in${a.totalBuyInCount === 1 ? '' : 's'}`),
-      kpi('Chips out', formatCurrency(a.totalAccountedCents), a.isBalanced ? 'Balanced ✓' : formatCurrency(a.discrepancyCents, true), a.isBalanced ? 'good' : 'warn')));
+      kpi('Pot', formatCurrency(a.totalBuyInCents), chips ? `${chipsWord(chips.issued)} given out` : `${a.totalBuyInCount} buy-in${a.totalBuyInCount === 1 ? '' : 's'}`),
+      chips
+        ? kpi('Chips back', chipsWord(chips.returned + chips.rakeChips), chips.diff === 0 ? 'Balanced ✓' : `${chips.diff > 0 ? '+' : '−'}${Math.abs(chips.diff).toLocaleString('en-US')} chips`, chips.diff === 0 ? 'good' : 'warn')
+        : kpi('Chips out', formatCurrency(a.totalAccountedCents), a.isBalanced ? 'Balanced ✓' : formatCurrency(a.discrepancyCents, true), a.isBalanced ? 'good' : 'warn')));
 
     const seg = h('div', { class: 'segmented', attrs: { role: 'tablist', 'aria-label': 'Player view' } },
       ...(['table', 'list'] as const).map(m => h('button', {
@@ -178,7 +185,7 @@ export function mountViewer(rawCode: string) {
       out.push(ovalTable({
         a,
         label: p => `${p.name}: ${formatBuyInCount(p.buyInCount)} in, chips ${formatCurrency(p.cashOutCents)}, net ${formatCurrency(p.netCents, true)}. Tap for details.`,
-        onSeat: p => openSeatDetails(p, snap!.defaultBuyIn),
+        onSeat: p => openSeatDetails({ ...p, chipsGiven: chipsOf(p.id)?.issued, chipsBack: chipsOf(p.id)?.returned }, snap!.defaultBuyIn),
         note: p => `${formatBuyInCount(p.buyInCount)} · ${formatCurrency(p.buyInCents)}`,
         hint: 'Tap a seat for details',
         highlightId: meId ?? undefined
@@ -193,7 +200,7 @@ export function mountViewer(rawCode: string) {
           h('span', { class: `net mono ${p.netCents > 0 ? 'good' : p.netCents < 0 ? 'bad' : 'muted'}`, text: formatCurrency(p.netCents, true) })),
         h('div', { class: 'view-meta mono' },
           h('span', { text: `In: ${formatBuyInCount(p.buyInCount)} · ${formatCurrency(p.buyInCents)}` }),
-          h('span', { text: `Chips: ${formatCurrency(p.cashOutCents)}` }))))));
+          h('span', { text: chipsOf(p.id) ? `Back: ${chipsWord(chipsOf(p.id)!.returned)} = ${formatCurrency(p.cashOutCents)}` : `Chips: ${formatCurrency(p.cashOutCents)}` }))))));
     }
 
     if (a.expenseCents > 0) {
@@ -211,7 +218,7 @@ export function mountViewer(rawCode: string) {
     if (a.players.length >= 2 && a.isBalanced) {
       out.push(header(snap.isEnded ? 'Who pays whom' : 'Payments if settled now', a.transfers.length ? `${a.transfers.length} transfer${a.transfers.length === 1 ? '' : 's'}` : ''));
       out.push(a.transfers.length === 0
-        ? group(h('div', { class: 'row empty' }, h('span', { text: 'No payments needed 🎉' })))
+        ? group(h('div', { class: 'row empty' }, h('span', { text: (snap.payments ?? []).length ? 'Everything is paid up 🎉' : 'No payments needed 🎉' })))
         : group(...a.transfers.map(t => {
             const paid = Boolean(snap!.paid[paidKey(t.id, t.amountCents)]);
             return h('div', { class: `row transfer ${paid ? 'paid' : ''}` },
@@ -223,6 +230,12 @@ export function mountViewer(rawCode: string) {
           })));
     } else if (a.players.length >= 2) {
       out.push(group(h('div', { class: 'row banner info' }, h('span', { text: 'The host is still entering chips — payments appear once the table balances.' }))));
+    }
+    if ((snap.payments ?? []).length) {
+      out.push(header('Payments already made', formatCurrency((snap.payments ?? []).reduce((x, p) => x + p.cents, 0))));
+      out.push(group(...(snap.payments ?? []).map(p => h('div', { class: 'row' },
+        h('span', { class: 'grow', text: `${paymentName(a, p.fromId)} paid ${paymentName(a, p.toId)}` }),
+        h('span', { class: 'mono', text: formatCurrency(p.cents) })))));
     }
     if (a.players.length >= 2) {
       out.push(header('Standings'));
@@ -288,12 +301,13 @@ export function mountViewer(rawCode: string) {
       h('button', { class: 'btn plain block', text: 'Cancel', on: { click: close } })));
   }
 
-  function openSeatDetails(p: { name: string; buyInCount: number; buyInCents: number; cashOutCents: number; netCents: number }, unit: number) {
+  function openSeatDetails(p: { name: string; buyInCount: number; buyInCents: number; cashOutCents: number; netCents: number; chipsGiven?: number; chipsBack?: number }, unit: number) {
     openSheet(p.name, close => h('div', { class: 'sheet-body' },
       group(
         h('div', { class: 'row' }, h('span', { class: 'muted', text: 'Buy-ins' }), h('strong', { class: 'mono grow right', text: `${formatBuyInCount(p.buyInCount)} (${formatUnit(unit)} each)` })),
         h('div', { class: 'row' }, h('span', { class: 'muted', text: 'Total in' }), h('strong', { class: 'mono grow right', text: formatCurrency(p.buyInCents) })),
-        h('div', { class: 'row' }, h('span', { class: 'muted', text: 'Chips' }), h('strong', { class: 'mono grow right', text: formatCurrency(p.cashOutCents) })),
+        ...(p.chipsGiven !== undefined ? [h('div', { class: 'row' }, h('span', { class: 'muted', text: 'Chips given' }), h('strong', { class: 'mono grow right', text: chipsWord(p.chipsGiven) }))] : []),
+        h('div', { class: 'row' }, h('span', { class: 'muted', text: p.chipsBack !== undefined ? 'Chips handed back' : 'Chips' }), h('strong', { class: 'mono grow right', text: p.chipsBack !== undefined ? `${chipsWord(p.chipsBack)} = ${formatCurrency(p.cashOutCents)}` : formatCurrency(p.cashOutCents) })),
         h('div', { class: 'row' }, h('span', { class: 'muted', text: 'Net' }),
           h('strong', { class: `mono grow right ${p.netCents > 0 ? 'good' : p.netCents < 0 ? 'bad' : 'muted'}`, text: formatCurrency(p.netCents, true) }))),
       h('p', { class: 'muted small', text: 'View only — the host updates these numbers.' }),
@@ -307,7 +321,7 @@ export function mountViewer(rawCode: string) {
   /** "Host updated 3 min ago" — and a nudge when nothing has changed for a while; plus how long the link lasts. */
   const freshText = () => {
     if (!snap) return '';
-    const quiet = Date.now() - snap.updatedAt;
+    const quiet = Date.now() + clockSkew - snap.updatedAt; // the host's time is compared with the SERVER's clock, not this phone's
     const until = validUntil ? ` · link valid until ${new Date(validUntil).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}` : '';
     return `Host updated ${ago(quiet)}${quiet > 10 * 60000 && !snap.isEnded ? ' — the host may be away' : ''}${until}`;
   };
@@ -320,7 +334,8 @@ export function mountViewer(rawCode: string) {
     phase === 'gone' ? (goneReason === 'stopped' ? 'Stopped' : 'Expired') : '';
 
   function render() {
-    const pill = !snap ? null : h('span', { class: `pill ${snap.isEnded ? 'amber' : 'green'}`, text: snap.isEnded ? 'Settled' : 'Live' });
+    const lost = phase === 'gone';
+    const pill = !snap ? null : h('span', { class: `pill ${lost ? 'amber' : snap.isEnded ? 'amber' : 'green'}`, text: lost ? (goneReason === 'stopped' ? 'Stopped' : 'Not found') : snap.isEnded ? 'Settled' : 'Live' });
     app.replaceChildren(
       h('main', { class: 'scroll' },
         h('div', { class: 'large-title' }, h('h1', { text: 'Live table' }), pill),
@@ -329,7 +344,7 @@ export function mountViewer(rawCode: string) {
         h('div', { class: 'view' }, ...body())),
       h('nav', { class: 'tabbar viewer-bar', attrs: { 'aria-label': 'Live view' } },
         (statusEl = h('span', { class: `viewer-status ${phase}`, text: statusText(), attrs: { role: 'status', 'aria-live': 'polite' } })),
-        h('button', { class: 'link', text: 'Refresh', attrs: { 'aria-label': 'Refresh now' }, on: { click: () => { failures = 0; void poll(); toast('Refreshing…'); } } }),
+        h('button', { class: 'link', text: 'Refresh', attrs: { 'aria-label': 'Refresh now' }, on: { click: () => { failures = 0; if (phase === 'gone') { phase = 'loading'; miss404 = 1; } void poll(); toast('Refreshing…'); } } }),
         h('button', { class: 'link', text: 'Leave', attrs: { 'aria-label': 'Leave live view' }, on: { click: leave } })));
   }
 
@@ -376,6 +391,8 @@ export function mountViewer(rawCode: string) {
       goneRetries = 0;
       const changed = (!data.unchanged && !!data.snapshot) || phase !== 'ok';
       if (data.expiresAt) validUntil = data.expiresAt;
+      const serverDate = Date.parse(res.headers.get('date') ?? '');
+      if (Number.isFinite(serverDate)) clockSkew = serverDate - Date.now();
       if (!data.unchanged) claims = Array.isArray(data.claims) ? data.claims : [];
       if (!data.unchanged && data.snapshot) {
         const before = snap;
