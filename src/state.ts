@@ -163,6 +163,7 @@ export function addPayment(fromId: string, toId: string, cents: number): string 
   if (cents > MAX_PAYMENT_CENTS) return 'That amount is too large.';
   if ((s.payments ?? []).length >= MAX_PAYMENTS) return `You can record up to ${MAX_PAYMENTS} payments.`;
   s.payments = [...(s.payments ?? []), { id: uid('pay'), fromId, toId, cents: Math.round(cents), t: Date.now() }];
+  s.paid = {}; // the amounts to pay changed, so earlier ticks no longer mean the same thing
   note(`${paymentName(audit(), fromId)} paid ${paymentName(audit(), toId)} ${formatCurrency(Math.round(cents))}`);
   commit();
   return null;
@@ -170,6 +171,7 @@ export function addPayment(fromId: string, toId: string, cents: number): string 
 export function removePayment(id: string) {
   const gone = (state.session.payments ?? []).find(p => p.id === id);
   state.session.payments = (state.session.payments ?? []).filter(p => p.id !== id);
+  state.session.paid = {};
   if (gone) note(`Removed a payment of ${formatCurrency(gone.cents)}`);
   commit();
 }
@@ -509,7 +511,7 @@ export function importBackup(text: string): string | null {
   const s = parsed.session;
   replaceSession({
     id: s.id, name: s.name, defaultBuyIn: s.defaultBuyIn, chipsPerBuyIn: s.chipsPerBuyIn, expenseCents: s.expenseCents,
-    isEnded: false, isDemo: false, players: s.players, paid: {}, bills: s.bills ?? [], round: s.round === true
+    isEnded: false, isDemo: false, players: s.players, paid: {}, bills: s.bills ?? [], round: s.round === true, payments: (s.payments ?? []).map(p => ({ ...p }))
   });
   state.tab = 'table';
   commit();

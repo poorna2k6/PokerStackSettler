@@ -23,7 +23,7 @@ const B = process.env.BASE || 'http://localhost:4174/';
   await p.click('.sheet button:has-text("End session")'); await p.waitForTimeout(1200);
   let t = await p.locator('body').innerText();
   ok('before: Bob pays Ann $30 and Cy pays Ann $20', /Bob pays Ann/.test(t) && /\$30\.00/.test(t) && /Cy pays Ann/.test(t));
-  await p.click('button:has-text("Record a payment")'); await p.waitForTimeout(500);
+  await p.click('button:has-text("Record a part payment")'); await p.waitForTimeout(500);
   ok('sheet offers the payments still to make', /Bob → Ann/.test(await p.locator('.sheet').innerText()));
   await p.click('.sheet button[aria-label^="Fill in: Bob pays Ann"]'); await p.waitForTimeout(300);
   await p.fill('input[aria-label="Amount paid in dollars"]', '12'); await p.waitForTimeout(200);
@@ -38,7 +38,7 @@ const B = process.env.BASE || 'http://localhost:4174/';
   const vt = await v.locator('body').innerText();
   ok('viewer shows the payment and the remaining $18', /Payments already made/i.test(vt) && /Bob paid Ann/.test(vt) && /\$18\.00/.test(vt));
   // full payment of the rest
-  await p.click('button:has-text("Record a payment")'); await p.waitForTimeout(500);
+  await p.click('button:has-text("Record a part payment")'); await p.waitForTimeout(500);
   await p.click('.sheet button[aria-label^="Fill in: Bob pays Ann"]'); await p.waitForTimeout(300);
   await p.click('.sheet button:has-text("Save payment")'); await p.waitForTimeout(900);
   t = await p.locator('body').innerText();
@@ -53,6 +53,17 @@ const B = process.env.BASE || 'http://localhost:4174/';
   await p.click('.tab:has-text("Settle")'); await p.waitForTimeout(500);
   t = await p.locator('body').innerText();
   ok('payments survive a reload', /Bob paid Ann/.test(t));
+  // backup: download .txt, restore it from Settings: the payments must come back
+  await p.click('.tab:has-text("Settle")'); await p.waitForTimeout(400);
+  const [dl] = await Promise.all([p.waitForEvent('download'), p.click('button:has-text("Download .txt")')]);
+  const path = await dl.path();
+  await p.click('.tab:has-text("Settings")'); await p.waitForTimeout(400);
+  await p.setInputFiles('input[type=file]', path); await p.waitForTimeout(600);
+  const restoreBtn = p.locator('.sheet button:has-text("Restore"), button:has-text("Restore")');
+  if (await restoreBtn.count()) { await restoreBtn.first().click(); await p.waitForTimeout(900); }
+  await p.click('.tab:has-text("Settle")'); await p.waitForTimeout(600);
+  t = await p.locator('body').innerText();
+  ok('payments come back after restoring a .txt backup', /Bob paid Ann/.test(t) && /\$18\.00/.test(t), t.match(/Bob paid[^\n]*/)?.[0]);
   ok('no page errors', errs.length === 0, errs.join(';'));
   await b.close();
 })();

@@ -1,6 +1,6 @@
 // "Record a payment": money one person already handed to another, in part or in full.
 import { h, haptic, openSheet, confirmSheet, toast } from './dom';
-import { formatCurrency, paymentName, toCents } from './engine';
+import { formatCurrency, paymentCounts, paymentName, paidKey, toCents } from './engine';
 import { addPayment, audit, removePayment, state } from './state';
 import { group } from './ui';
 
@@ -39,15 +39,21 @@ export function openPaymentSheet(pre?: { fromId: string; toId: string; cents: nu
     const drawFrom = chipRow(fromRow, () => from, id => { from = id; if (to === id) to = ''; }, () => '');
     const drawTo = chipRow(toRow, () => to, id => { to = id; }, () => from);
     const drawSummary = () => {
+      error.textContent = '';
       const cents = toCents(amount.value);
       const t = a.transfers.find(x => x.fromId === from && x.toId === to);
+      const back = a.transfers.find(x => x.fromId === to && x.toId === from);
       summary.textContent = !from || !to
         ? 'Pick who paid and who received it.'
-        : `${paymentName(a, from)} paid ${paymentName(a, to)} ${cents > 0 ? formatCurrency(cents) : '…'}${t ? ` · they owed ${formatCurrency(t.amountCents)}${cents > 0 && cents < t.amountCents ? ` — ${formatCurrency(t.amountCents - cents)} still to pay` : cents === t.amountCents ? ' — fully paid ✓' : cents > t.amountCents ? ' — more than they owed' : ''}` : ''}`;
+        : `${paymentName(a, from)} paid ${paymentName(a, to)} ${cents > 0 ? formatCurrency(cents) : '…'}${
+          t ? ` · they owed ${formatCurrency(t.amountCents)}${cents > 0 && cents < t.amountCents ? ` — ${formatCurrency(t.amountCents - cents)} still to pay` : cents === t.amountCents ? ' — fully paid ✓' : cents > t.amountCents ? ` — ${formatCurrency(cents - t.amountCents)} MORE than they owed, so ${paymentName(a, to)} will owe it back` : ''}`
+          : cents > 0 ? ` · ${paymentName(a, from)} didn’t owe ${paymentName(a, to)} anything${back ? ' (it is the other way round)' : ''}, so this changes who owes whom` : ''}`;
     };
     function redrawAll() { drawFrom(); drawTo(); drawSummary(); }
     amount.addEventListener('input', drawSummary);
-    const suggestions = a.transfers.length === 0 ? [] : a.transfers.slice(0, 12).map(t => h('button', {
+    // transfers already ticked as paid are not "still to pay"
+    const open = a.transfers.filter(t => !state.session.paid[paidKey(t.id, t.amountCents)]);
+    const suggestions = open.length === 0 ? [] : open.slice(0, 12).map(t => h('button', {
       class: 'row action', attrs: { 'aria-label': `Fill in: ${t.fromName} pays ${t.toName} ${formatCurrency(t.amountCents)}` },
       on: { click: () => { from = t.fromId; to = t.toId; amount.value = (t.amountCents / 100).toFixed(2); redrawAll(); amount.focus(); } }
     }, h('span', { class: 'grow', text: `${t.fromName} → ${t.toName}` }), h('span', { class: 'mono', text: formatCurrency(t.amountCents) })));
@@ -60,8 +66,10 @@ export function openPaymentSheet(pre?: { fromId: string; toId: string; cents: nu
     };
     amount.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
     redrawAll();
+    // the keyboard must not cover the choices: start on the first person, not on the amount
+    requestAnimationFrame(() => (fromRow.firstElementChild as HTMLElement | null)?.focus({ preventScroll: true }));
     return h('div', { class: 'sheet-body' },
-      h('p', { class: 'muted small', text: 'Someone paid someone already? Record it here, in part or in full. The balances and “who pays whom” update straight away.' }),
+      h('p', { class: 'muted small', text: 'Use this when someone paid only PART of what they owed, or paid someone other than the person listed. If a listed payment was paid in full, just tap it on the Settle tab instead. Don’t do both.' }),
       ...(suggestions.length ? [h('div', { class: 'section-title' }, h('span', { text: 'Still to pay — tap to fill in' })), group(...suggestions)] : []),
       h('div', { class: 'section-title' }, h('span', { text: 'Who paid?' })), fromRow,
       h('div', { class: 'section-title' }, h('span', { text: 'Who received it?' })), toRow,
@@ -80,7 +88,9 @@ export function paymentList(): HTMLElement | null {
   return group(...list.map(p => h('div', { class: 'row' },
     h('span', { class: 'grow' },
       h('strong', { text: `${paymentName(a, p.fromId)} paid ${paymentName(a, p.toId)}` }),
-      h('div', { class: 'muted small', text: p.t ? new Date(p.t).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '' })),
+      paymentCounts(a, p)
+        ? h('div', { class: 'muted small', text: p.t ? new Date(p.t).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '' })
+        : h('div', { class: 'bad small', text: '⚠️ Does not count: that person or the house cut is no longer in this game. Delete it.' })),
     h('span', { class: 'mono', text: formatCurrency(p.cents) }),
     h('button', { class: 'icon-btn small', text: '✕', attrs: { 'aria-label': `Delete the payment of ${formatCurrency(p.cents)} from ${paymentName(a, p.fromId)} to ${paymentName(a, p.toId)}` },
       on: { click: () => confirmSheet({ title: 'Delete this payment?', message: `${paymentName(a, p.fromId)} → ${paymentName(a, p.toId)} · ${formatCurrency(p.cents)}\n\nThe balances go back to what they were before it.`, confirmLabel: 'Delete', destructive: true, onConfirm: () => removePayment(p.id) }) } })

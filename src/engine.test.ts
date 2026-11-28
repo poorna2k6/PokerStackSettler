@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildNotepad, buildReceipt, buyInCount, paidKey, uniqueSessionIds, formatUnit, leaderboard, parseBuyInUnit, sanitizeBuyIn, parseBackup, reconcile, sanitizePlayers, settleNodes, solve,
-  formatCurrency, toCents, splitEvenly, sanitizeBills, roundToDollars, sanitizeSaved, chipRateCents, chipSummary, reconcileChips, sanitizeChipsPerBuyIn, sanitizePayments, paymentName, MAX_BILL_CENTS, type Player
+  formatCurrency, toCents, splitEvenly, sanitizeBills, roundToDollars, sanitizeSaved, chipRateCents, chipSummary, reconcileChips, sanitizeChipsPerBuyIn, sanitizePayments, paymentName, paymentCounts, MAX_BILL_CENTS, type Player
 } from './engine';
 
 const P = (id: string, bi: number, co: number): Player => ({ id, name: id, buyInCents: bi, cashOutCents: co });
@@ -603,6 +603,18 @@ describe('payments already made (partial or full)', () => {
       expect([...m.values()].reduce((x, y) => x + y, 0)).toBe(0);
       for (const p of a.players) expect(m.get(p.id) ?? 0).toBe(p.remainingCents);
     }
+  });
+
+  it('a payment to a guest who later joined as a player still counts; one to someone who is gone is flagged', () => {
+    const bills = [{ id: 'b1', label: 'Pizza', cents: 3000, guest: 'Zed' }];
+    const withGuest = solve(base, 0, 100, bills, false, [{ id: '1', fromId: 'b', toId: 'guest:zed', cents: 1000, t: 0 }]);
+    expect(withGuest.guests[0].receivedCents).toBe(1000);
+    const joined = [...base, pl('z', 10000, 10000)].map(p => (p.id === 'z' ? { ...p, name: 'zed' } : p));
+    const after = solve(joined, 0, 100, [], false, [{ id: '1', fromId: 'b', toId: 'guest:zed', cents: 1000, t: 0 }]);
+    expect(after.players.find(p => p.id === 'z')!.receivedCents).toBe(1000);
+    expect(paymentCounts(after, { id: '1', fromId: 'b', toId: 'guest:zed', cents: 1000, t: 0 })).toBe(true);
+    const gone = solve(base, 0, 100, [], false, [{ id: '2', fromId: 'b', toId: 'guest:nobody', cents: 500, t: 0 }]);
+    expect(paymentCounts(gone, { id: '2', fromId: 'b', toId: 'guest:nobody', cents: 500, t: 0 })).toBe(false);
   });
 
   it('cleans payments from storage and writes them into the notepad and receipt', () => {

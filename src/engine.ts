@@ -428,14 +428,19 @@ export function solve(
   // Payments already made: the person who paid owes that much less, the person who received is owed that much less.
   const byId = new Map(nodes.map(n => [n.id, n]));
   const holder = new Map<string, { paidOutCents: number; receivedCents: number }>([...clean, ...guests].map(x => [x.id, x]));
+  // a person known as a guest who later joined as a player is the same person
+  const playerByName = new Map(clean.map(p => [`${GUEST_PREFIX}${p.name.trim().toLowerCase()}`, p.id]));
+  const resolveId = (id: string) => (byId.has(id) ? id : playerByName.get(id) ?? id);
   for (const pay of payments) {
-    const from = byId.get(pay.fromId);
-    const to = byId.get(pay.toId);
+    const fromId = resolveId(pay.fromId);
+    const toId = resolveId(pay.toId);
+    const from = byId.get(fromId);
+    const to = byId.get(toId);
     if (!from || !to || !(pay.cents > 0) || from === to) continue;
     from.net += pay.cents;
     to.net -= pay.cents;
-    const hf = holder.get(pay.fromId); if (hf) hf.paidOutCents += pay.cents;
-    const ht = holder.get(pay.toId); if (ht) ht.receivedCents += pay.cents;
+    const hf = holder.get(fromId); if (hf) hf.paidOutCents += pay.cents;
+    const ht = holder.get(toId); if (ht) ht.receivedCents += pay.cents;
   }
   for (const x of [...clean, ...guests]) x.remainingCents = byId.get(x.id)?.net ?? x.finalCents;
   if (roundPayments && isBalancedChips(clean, validExpense)) {
@@ -744,10 +749,19 @@ export function parseBackup(text: string): ParsedBackup | null {
   return session ? { kind: 'session', session } : null;
 }
 
+/** True when both people in a payment are still on this game (a payment to someone who is gone does not count). */
+export function paymentCounts(audit: Audit, p: Payment): boolean {
+  const known = (id: string) =>
+    (id === HOUSE_ID && audit.expenseCents > 0) || audit.players.some(x => x.id === id) || audit.guests.some(g => g.id === id) ||
+    (id.startsWith(GUEST_PREFIX) && audit.players.some(x => `${GUEST_PREFIX}${x.name.trim().toLowerCase()}` === id));
+  return known(p.fromId) && known(p.toId);
+}
+
 /** The name to show for a person in a payment: a player, a guest, or the house. */
 export function paymentName(audit: Audit, id: string): string {
   if (id === HOUSE_ID) return 'House';
-  return audit.players.find(p => p.id === id)?.name ?? audit.guests.find(g => g.id === id)?.name ?? 'Someone';
+  return audit.players.find(p => p.id === id)?.name ?? audit.guests.find(g => g.id === id)?.name
+    ?? (id.startsWith(GUEST_PREFIX) ? audit.players.find(p => `${GUEST_PREFIX}${p.name.trim().toLowerCase()}` === id)?.name ?? id.slice(GUEST_PREFIX.length) : 'Someone');
 }
 
 export function buildNotepad(s: SavedSession | (SessionData & { timestamp?: string; status?: string })): string {

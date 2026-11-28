@@ -10,7 +10,7 @@ import { openPaymentSheet, paymentList } from './payments';
 import { drawSettlement, sharePicture } from './picture';
 import { ackClaims, setShareTtl, shareUrl, startSharing, stopSharing, sync } from './sync';
 import {
-  buildReceipt, chipRateCents, formatBuyInCount, formatUnit, parseBackup, parseBuyInUnit, MAX_UNIT, MIN_UNIT, type Audit, formatCurrency, leaderboard, toCents, unitCentsFor,
+  buildReceipt, chipRateCents, paymentCounts, formatBuyInCount, formatUnit, parseBackup, parseBuyInUnit, MAX_UNIT, MIN_UNIT, type Audit, formatCurrency, leaderboard, toCents, unitCentsFor,
   type SavedSession
 } from './engine';
 import { PRESETS } from './presets';
@@ -151,7 +151,7 @@ function tableView(): HTMLElement {
       h('span', { text: '🔒 Session settled and locked' }),
       h('button', { class: 'link', text: 'Reopen', on: { click: () => confirmSheet({
         title: 'Reopen session?',
-        message: `Editing will be enabled again. You can settle it again afterwards.${Object.keys(state.session.paid).length ? '\n\nIf chips or expenses change, the “paid” ticks for payments whose amount changed will be cleared.' : ''}`,
+        message: `Editing will be enabled again. You can settle it again afterwards.${Object.keys(state.session.paid).length ? '\n\nIf chips or expenses change, the “paid” ticks for payments whose amount changed will be cleared. Payments you recorded stay and are applied to the new totals.' : ''}`,
         confirmLabel: 'Reopen', onConfirm: reopenSession }) } }))));
   } else if (!a.isBalanced && a.players.length > 0 && a.totalPlayerCashOutCents > 0) {
     const over = a.discrepancyCents > 0;
@@ -397,7 +397,7 @@ function confirmRemove(id: string, name: string, after?: () => void) {
   confirmSheet({
     title: `Remove ${name}?`,
     message: played
-      ? `${name} has ${formatCurrency(p!.buyInCents)} in the pot${p!.cashOutCents ? ` and handed back ${formatCurrency(p!.cashOutCents)}` : ''}. Removing them deletes that from the game, so everyone else’s results CHANGE (their win or loss is handed to the other players).\n\nIf ${name} is just leaving the game, keep them here, enter the chips they handed back, and settle as normal.${hasBills ? '\n\nExpenses they paid or shared will also change.' : ''}`
+      ? `${name} has ${formatCurrency(p!.buyInCents)} in the pot${p!.cashOutCents ? ` and handed back ${formatCurrency(p!.cashOutCents)}` : ''}. Removing them deletes that from the game, so everyone else’s results CHANGE (their win or loss is handed to the other players).\n\nIf ${name} is just leaving the game, keep them here, enter the chips they handed back, and settle as normal.${hasBills ? '\n\nExpenses they paid or shared will also change.' : ''}${(state.session.payments ?? []).some(x => x.fromId === id || x.toId === id) ? '\n\nPayments recorded for them will be deleted too.' : ''}`
       : 'They have no buy-ins yet, so nothing else changes.',
     confirmLabel: played ? 'Remove anyway' : 'Remove', cancelLabel: played ? 'Keep in the game' : undefined, destructive: true,
     onConfirm: () => { removePlayer(id); after?.(); }
@@ -661,7 +661,7 @@ function settleView(): HTMLElement {
     })));
   }
 
-  view.append(header('Who pays whom', a.transfers.length ? `tap to mark paid${s.round ? ' · whole dollars' : ''}${(s.payments ?? []).length ? ' · after payments made' : ''}` : ''));
+  view.append(header('Who pays whom', a.transfers.length ? `tap to tick paid in full${s.round ? ' · whole $' : ''}${(s.payments ?? []).length ? ' · after payments' : ''}` : ''));
   if (a.transfers.length === 0 || !a.isBalanced || a.players.length < 2) {
     const msg = a.players.length < 2 ? 'Add at least 2 players to see payments'
       : !a.isBalanced ? 'Fix the chip mismatch to see payments'
@@ -687,6 +687,15 @@ function settleView(): HTMLElement {
           h('span', { class: t.isHouse ? 'house' : 'good', text: t.toName })),
         h('span', { class: 'mono amt', text: formatCurrency(t.amountCents) }));
     })));
+  }
+
+  if ((a.isBalanced && a.players.length >= 2) || (s.payments ?? []).length) {
+    const paidSum = (s.payments ?? []).filter(p => paymentCounts(a, p)).reduce((x, p) => x + p.cents, 0);
+    view.append(header('Payments already made', paidSum ? `${formatCurrency(paidSum)} so far` : ''));
+    const pl = paymentList();
+    if (pl) view.append(pl);
+    view.append(h('button', { class: 'btn tinted block', text: '＋ Record a part payment or a different payment', on: { click: () => openPaymentSheet() } }));
+    view.append(h('div', { class: 'foot', text: 'A listed payment paid in full? Just tap it above to tick it. Someone paid only part, or paid someone else? Record it here and the list above shows only what is still to pay. Don’t do both for the same money.' }));
   }
 
   const csum = chipInfo();
@@ -720,15 +729,6 @@ function settleView(): HTMLElement {
   view.append(group(h('button', { class: 'row action', on: { click: () => openExpenses() } },
     h('span', { class: 'grow', text: 'Extra expenses (food, drinks…)' }),
     h('span', { class: 'muted mono', text: hasBills ? formatCurrency(a.billsTotalCents) : s.isEnded ? 'None' : 'Add' }), h('span', { class: 'muted', text: '›' }))));
-
-  if ((a.isBalanced && a.players.length >= 2) || (s.payments ?? []).length) {
-    const paidSum = (s.payments ?? []).reduce((x, p) => x + p.cents, 0);
-    view.append(header('Payments already made', paidSum ? `${formatCurrency(paidSum)} so far` : ''));
-    const pl = paymentList();
-    if (pl) view.append(pl);
-    view.append(h('button', { class: 'btn tinted block', text: '＋ Record a payment (part or full)', on: { click: () => openPaymentSheet() } }));
-    view.append(h('div', { class: 'foot', text: 'Someone paid someone already, even just part of it? Record it and the list above shows only what is still to pay.' }));
-  }
 
   view.append(header('Settlement options'));
   view.append(group(
