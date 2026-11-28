@@ -31,6 +31,11 @@ export interface AuditPlayer extends Player {
   paidCents: number;
   /** what they actually settle: poker result + what they paid - their share */
   finalCents: number;
+  /** money they have already handed to others / received from others since settling (see Payment) */
+  paidOutCents: number;
+  receivedCents: number;
+  /** what is still to come after those payments: positive = still owed to them, negative = they still owe */
+  remainingCents: number;
 }
 
 /** Someone who is not playing but paid for an extra expense (pizza guy, a friend who ran to the shop). */
@@ -41,6 +46,41 @@ export interface AuditGuest {
   /** their share of expenses they were ticked on (a guest who ate too) */
   shareCents: number;
   finalCents: number;
+  paidOutCents: number;
+  receivedCents: number;
+  remainingCents: number;
+}
+
+/** Money one person already handed to another to settle up (a part payment or a full one). */
+export interface Payment {
+  id: string;
+  fromId: string;
+  toId: string;
+  cents: number;
+  /** when it was recorded (ms since epoch) */
+  t: number;
+}
+export const MAX_PAYMENTS = 60;
+export const MAX_PAYMENT_CENTS = 10_000_000;
+
+export function sanitizePayments(raw: unknown): Payment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: Payment[] = [];
+  const seen = new Set<string>();
+  for (const r of raw) {
+    if (out.length >= MAX_PAYMENTS) break;
+    if (!r || typeof r !== 'object') continue;
+    const o = r as Record<string, unknown>;
+    const cents = Math.round(Number(o.cents));
+    const fromId = typeof o.fromId === 'string' ? o.fromId.slice(0, 120) : '';
+    const toId = typeof o.toId === 'string' ? o.toId.slice(0, 120) : '';
+    if (!Number.isFinite(cents) || cents <= 0 || cents > MAX_PAYMENT_CENTS || !fromId || !toId || fromId === toId) continue;
+    let id = typeof o.id === 'string' && o.id ? o.id.slice(0, 64) : `pay_${out.length}`;
+    while (seen.has(id)) id += '_';
+    seen.add(id);
+    out.push({ id, fromId, toId, cents, t: Number.isFinite(Number(o.t)) ? Math.round(Number(o.t)) : 0 });
+  }
+  return out;
 }
 
 /** An extra expense for the evening (food, drinks…), split equally between everyone who played. */
@@ -314,7 +354,8 @@ export function solve(
   expenseCents = 0,
   stdBuyInDollars = 100,
   bills: Bill[] = [],
-  roundPayments = false
+  roundPayments = false,
+  payments: Payment[] = []
 ): Audit {
   const unit = unitCentsFor(stdBuyInDollars);
   const clean: AuditPlayer[] = players.map(p => {
@@ -329,7 +370,10 @@ export function solve(
       netCents: co - bi,
       shareCents: 0,
       paidCents: 0,
-      finalCents: co - bi
+      finalCents: co - bi,
+      paidOutCents: 0,
+      receivedCents: 0,
+      remainingCents: co - bi
     };
   });
 
@@ -345,7 +389,7 @@ export function solve(
     if (player) { player.paidCents += cents; continue; }
     const name = cleanName(b.guest || 'Someone else');
     const key = name.toLowerCase();
-    const g = guestMap.get(key) ?? { id: `${GUEST_PREFIX}${key}`, name, paidCents: 0, shareCents: 0, finalCents: 0 };
+    const g = guestMap.get(key) ?? { id: `${GUEST_PREFIX}${key}`, name, paidCents: 0, shareCents: 0, finalCents: 0, paidOutCents: 0, receivedCents: 0, remainingCents: 0 };
     g.paidCents += cents;
     guestMap.set(key, g);
   }
@@ -381,6 +425,19 @@ export function solve(
   if (validExpense > 0) {
     nodes.push({ id: HOUSE_ID, name: 'House / Expense Pot', net: validExpense, isHouse: true });
   }
+  // Payments already made: the person who paid owes that much less, the person who received is owed that much less.
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const holder = new Map<string, { paidOutCents: number; receivedCents: number }>([...clean, ...guests].map(x => [x.id, x]));
+  for (const pay of payments) {
+    const from = byId.get(pay.fromId);
+    const to = byId.get(pay.toId);
+    if (!from || !to || !(pay.cents > 0) || from === to) continue;
+    from.net += pay.cents;
+    to.net -= pay.cents;
+    const hf = holder.get(pay.fromId); if (hf) hf.paidOutCents += pay.cents;
+    const ht = holder.get(pay.toId); if (ht) ht.receivedCents += pay.cents;
+  }
+  for (const x of [...clean, ...guests]) x.remainingCents = byId.get(x.id)?.net ?? x.finalCents;
   if (roundPayments && isBalancedChips(clean, validExpense)) {
     const r = roundToDollars(nodes.map(n => n.net));
     nodes.forEach((n, i) => { n.net = r[i]; });
@@ -567,6 +624,8 @@ export interface SessionData {
   bills?: Bill[];
   /** the last few things that happened at the table, newest last (shown to viewers) */
   log?: LogEntry[];
+  /** payments already made between people to settle up (partial or full) */
+  payments?: Payment[];
   /** round who-pays-whom amounts to whole dollars */
   round?: boolean;
   /** a message from the host to everyone watching the live link */
@@ -603,6 +662,7 @@ export interface SavedSession {
   paid?: Record<string, boolean>;
   bills?: Bill[];
   round?: boolean;
+  payments?: Payment[];
 }
 
 export const MIN_UNIT = 0.01;
@@ -645,7 +705,8 @@ export function sanitizeSaved(raw: unknown): SavedSession | null {
     players,
     paid: sanitizePaid(o.paid),
     bills: sanitizeBills(o.bills),
-    round: o.round === true
+    round: o.round === true,
+    payments: sanitizePayments(o.payments)
   };
 }
 
@@ -683,9 +744,15 @@ export function parseBackup(text: string): ParsedBackup | null {
   return session ? { kind: 'session', session } : null;
 }
 
+/** The name to show for a person in a payment: a player, a guest, or the house. */
+export function paymentName(audit: Audit, id: string): string {
+  if (id === HOUSE_ID) return 'House';
+  return audit.players.find(p => p.id === id)?.name ?? audit.guests.find(g => g.id === id)?.name ?? 'Someone';
+}
+
 export function buildNotepad(s: SavedSession | (SessionData & { timestamp?: string; status?: string })): string {
   const expense = 'expenseCents' in s ? s.expenseCents : 0;
-  const audit = solve(s.players, expense, s.defaultBuyIn, s.bills ?? [], 'round' in s && s.round === true);
+  const audit = solve(s.players, expense, s.defaultBuyIn, s.bills ?? [], 'round' in s && s.round === true, s.payments ?? []);
   const stamp =
     ('timestamp' in s && s.timestamp) || new Date().toISOString().slice(0, 16).replace('T', ' ');
   const status =
@@ -738,7 +805,11 @@ export function buildNotepad(s: SavedSession | (SessionData & { timestamp?: stri
     chips.lines.forEach(l => lines.push(`${l.name.slice(0, 19).padEnd(20)} had ${String(l.issued).padStart(6)} chips, returned ${String(l.returned).padStart(6)} chips = ${formatCurrency(l.valueCents)} (net ${formatCurrency(l.netCents, true)})`));
     lines.push(`Total: ${chips.issued} chips given out, ${chips.returned}${chips.rakeChips ? ` + ${chips.rakeChips} rake` : ''} chips returned${chips.diff ? ` (${chips.diff > 0 ? chips.diff + ' too many' : -chips.diff + ' missing'})` : ' — all accounted for'}`);
   }
-  lines.push(dash, `2. WHO PAYS WHOM (${audit.transfers.length} transfers)`, dash);
+  if ((s.payments ?? []).length) {
+    lines.push(dash, 'PAYMENTS ALREADY MADE', dash);
+    for (const p of s.payments ?? []) lines.push(`- ${paymentName(audit, p.fromId)} paid ${paymentName(audit, p.toId)}: ${formatCurrency(p.cents)}`);
+  }
+  lines.push(dash, `2. WHO PAYS WHOM (${audit.transfers.length} transfers still to pay)`, dash);
   if (audit.transfers.length === 0) lines.push('* No payments needed.');
   audit.transfers.forEach((t, i) =>
     lines.push(`${i + 1}. ${t.fromName} ---> ${t.toName}: ${formatCurrency(t.amountCents)}`)
@@ -751,7 +822,8 @@ export function buildNotepad(s: SavedSession | (SessionData & { timestamp?: stri
     chipsPerBuyIn: s.chipsPerBuyIn,
     players: s.players,
     bills: s.bills ?? [],
-    round: 'round' in s && s.round === true
+    round: 'round' in s && s.round === true,
+    payments: s.payments ?? []
   });
   lines.push(bar, 'MACHINE RESTORE PAYLOAD (keep this line to restore into the app):', MARKER + payload, bar);
   return lines.join('\n');
@@ -761,9 +833,15 @@ export function buildReceipt(
   name: string,
   audit: Audit,
   paid: Record<string, boolean>,
-  chips?: ChipSummary | null
+  chips?: ChipSummary | null,
+  payments: Payment[] = []
 ): string {
   const lines = [`♠️ ${name} — Final Settlement`, ''];
+  if (payments.length) {
+    lines.push('Already paid:');
+    payments.forEach(p => lines.push(`✅ ${paymentName(audit, p.fromId)} ➡️ ${paymentName(audit, p.toId)}: ${formatCurrency(p.cents)}`));
+    lines.push('', 'Still to pay:');
+  }
   if (audit.transfers.length === 0) lines.push('No payments needed.');
   audit.transfers.forEach(t =>
     lines.push(`${paid[paidKey(t.id, t.amountCents)] ? '✅' : '⬜'} ${t.fromName} ➡️ ${t.toName}: ${formatCurrency(t.amountCents)}`)

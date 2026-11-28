@@ -4,6 +4,27 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 
 // src/engine.ts
+var MAX_PAYMENTS = 60;
+var MAX_PAYMENT_CENTS = 1e7;
+function sanitizePayments(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const r of raw) {
+    if (out.length >= MAX_PAYMENTS) break;
+    if (!r || typeof r !== "object") continue;
+    const o = r;
+    const cents = Math.round(Number(o.cents));
+    const fromId = typeof o.fromId === "string" ? o.fromId.slice(0, 120) : "";
+    const toId = typeof o.toId === "string" ? o.toId.slice(0, 120) : "";
+    if (!Number.isFinite(cents) || cents <= 0 || cents > MAX_PAYMENT_CENTS || !fromId || !toId || fromId === toId) continue;
+    let id = typeof o.id === "string" && o.id ? o.id.slice(0, 64) : `pay_${out.length}`;
+    while (seen.has(id)) id += "_";
+    seen.add(id);
+    out.push({ id, fromId, toId, cents, t: Number.isFinite(Number(o.t)) ? Math.round(Number(o.t)) : 0 });
+  }
+  return out;
+}
 var MAX_NAME = 40;
 var MAX_BILLS = 30;
 var MAX_GUESTS = 8;
@@ -180,6 +201,7 @@ function sanitizeSnapshot(raw, now = Date.now()) {
     paid: sanitizePaid(o.paid),
     bills: sanitizeBills(o.bills),
     log: sanitizeLog(o.log),
+    payments: sanitizePayments(o.payments),
     note: typeof o.note === "string" ? o.note.trim().slice(0, MAX_NOTE) : "",
     round: o.round === true,
     updatedAt: now

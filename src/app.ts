@@ -6,6 +6,7 @@ import { openHandsSheet } from './hands';
 import { askExtraExpenses, openExpenses, previewLines } from './expenses';
 import { openHandoverSheet } from './handover';
 import { renderQr } from './qr';
+import { openPaymentSheet, paymentList } from './payments';
 import { drawSettlement, sharePicture } from './picture';
 import { ackClaims, setShareTtl, shareUrl, startSharing, stopSharing, sync } from './sync';
 import {
@@ -660,10 +661,12 @@ function settleView(): HTMLElement {
     })));
   }
 
-  view.append(header('Who pays whom', a.transfers.length ? `tap to mark paid${s.round ? ' · whole dollars' : ''}` : ''));
+  view.append(header('Who pays whom', a.transfers.length ? `tap to mark paid${s.round ? ' · whole dollars' : ''}${(s.payments ?? []).length ? ' · after payments made' : ''}` : ''));
   if (a.transfers.length === 0 || !a.isBalanced || a.players.length < 2) {
     const msg = a.players.length < 2 ? 'Add at least 2 players to see payments'
       : !a.isBalanced ? 'Fix the chip mismatch to see payments'
+      : (s.payments ?? []).length
+        ? 'Everything is paid up 🎉'
       : s.round && a.players.some(p => p.finalCents !== 0)
         ? 'Everyone owes less than $1, so nothing needs paying (whole-dollar rounding is on).'
       : 'No payments needed 🎉';
@@ -718,6 +721,15 @@ function settleView(): HTMLElement {
     h('span', { class: 'grow', text: 'Extra expenses (food, drinks…)' }),
     h('span', { class: 'muted mono', text: hasBills ? formatCurrency(a.billsTotalCents) : s.isEnded ? 'None' : 'Add' }), h('span', { class: 'muted', text: '›' }))));
 
+  if ((a.isBalanced && a.players.length >= 2) || (s.payments ?? []).length) {
+    const paidSum = (s.payments ?? []).reduce((x, p) => x + p.cents, 0);
+    view.append(header('Payments already made', paidSum ? `${formatCurrency(paidSum)} so far` : ''));
+    const pl = paymentList();
+    if (pl) view.append(pl);
+    view.append(h('button', { class: 'btn tinted block', text: '＋ Record a payment (part or full)', on: { click: () => openPaymentSheet() } }));
+    view.append(h('div', { class: 'foot', text: 'Someone paid someone already, even just part of it? Record it and the list above shows only what is still to pay.' }));
+  }
+
   view.append(header('Settlement options'));
   view.append(group(
     h('button', {
@@ -732,7 +744,7 @@ function settleView(): HTMLElement {
     ] : [])));
   if (s.share && !s.isDemo) view.append(h('div', { class: 'foot', text: 'The note shows at the top of the live link. After you settle, the link stays live for the time chosen above, then it is deleted.' }));
 
-  const receipt = () => buildReceipt(s.name, a, s.paid, chipInfo());
+  const receipt = () => buildReceipt(s.name, a, s.paid, chipInfo(), s.payments ?? []);
   if (a.players.length === 0) return view;
   view.append(
     h('button', { class: 'btn primary block', text: 'Share / copy receipt', on: { click: async () => {

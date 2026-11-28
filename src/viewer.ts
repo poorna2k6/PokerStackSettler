@@ -3,7 +3,7 @@
 import { h, openSheet, toast } from './dom';
 import { openHandsSheet } from './hands';
 import { drawSettlement, sharePicture } from './picture';
-import { chipSummary, formatBuyInCount, formatCurrency, formatUnit, paidKey, solve, type ChipSummary } from './engine';
+import { chipSummary, formatBuyInCount, formatCurrency, formatUnit, paidKey, paymentName, solve, type ChipSummary } from './engine';
 import { makeHostKey } from './keys';
 import { formatCode, normalizeCode, type PublicOffer, type SharedSnapshot } from './shared';
 import { THEMES, loadTheme } from './storage';
@@ -151,7 +151,7 @@ export function mountViewer(rawCode: string) {
     if (!snap) {
       return [group(h('div', { class: 'row empty' }, h('span', { text: phase === 'offline' ? 'Can’t reach the server — retrying…' : 'Loading the table…' })))];
     }
-    const a = solve(snap.players, snap.expenseCents, snap.defaultBuyIn, snap.bills ?? [], snap.round === true);
+    const a = solve(snap.players, snap.expenseCents, snap.defaultBuyIn, snap.bills ?? [], snap.round === true, snap.payments ?? []);
     chips = snap.chipsPerBuyIn ? chipSummary(snap.players, snap.defaultBuyIn, snap.chipsPerBuyIn, snap.expenseCents) : null;
     const out: Node[] = [
       h('div', { class: 'demo-card view-only' },
@@ -218,7 +218,7 @@ export function mountViewer(rawCode: string) {
     if (a.players.length >= 2 && a.isBalanced) {
       out.push(header(snap.isEnded ? 'Who pays whom' : 'Payments if settled now', a.transfers.length ? `${a.transfers.length} transfer${a.transfers.length === 1 ? '' : 's'}` : ''));
       out.push(a.transfers.length === 0
-        ? group(h('div', { class: 'row empty' }, h('span', { text: 'No payments needed 🎉' })))
+        ? group(h('div', { class: 'row empty' }, h('span', { text: (snap.payments ?? []).length ? 'Everything is paid up 🎉' : 'No payments needed 🎉' })))
         : group(...a.transfers.map(t => {
             const paid = Boolean(snap!.paid[paidKey(t.id, t.amountCents)]);
             return h('div', { class: `row transfer ${paid ? 'paid' : ''}` },
@@ -230,6 +230,12 @@ export function mountViewer(rawCode: string) {
           })));
     } else if (a.players.length >= 2) {
       out.push(group(h('div', { class: 'row banner info' }, h('span', { text: 'The host is still entering chips — payments appear once the table balances.' }))));
+    }
+    if ((snap.payments ?? []).length) {
+      out.push(header('Payments already made', formatCurrency((snap.payments ?? []).reduce((x, p) => x + p.cents, 0))));
+      out.push(group(...(snap.payments ?? []).map(p => h('div', { class: 'row' },
+        h('span', { class: 'grow', text: `${paymentName(a, p.fromId)} paid ${paymentName(a, p.toId)}` }),
+        h('span', { class: 'mono', text: formatCurrency(p.cents) })))));
     }
     if (a.players.length >= 2) {
       out.push(header('Standings'));

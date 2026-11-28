@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildNotepad, buildReceipt, buyInCount, paidKey, uniqueSessionIds, formatUnit, leaderboard, parseBuyInUnit, sanitizeBuyIn, parseBackup, reconcile, sanitizePlayers, settleNodes, solve,
-  formatCurrency, toCents, splitEvenly, sanitizeBills, roundToDollars, sanitizeSaved, chipRateCents, chipSummary, reconcileChips, sanitizeChipsPerBuyIn, MAX_BILL_CENTS, type Player
+  formatCurrency, toCents, splitEvenly, sanitizeBills, roundToDollars, sanitizeSaved, chipRateCents, chipSummary, reconcileChips, sanitizeChipsPerBuyIn, sanitizePayments, paymentName, MAX_BILL_CENTS, type Player
 } from './engine';
 
 const P = (id: string, bi: number, co: number): Player => ({ id, name: id, buyInCents: bi, cashOutCents: co });
@@ -541,5 +541,81 @@ describe('typed amounts and renamed guests', () => {
     const bills = [{ id: 'b', label: 'Beer', cents: 900, payerId: 'a', sharedBy: ['b', 'guest:joe'] }];
     const a = solve([pl('a', 'Al'), pl('b', 'Bo'), pl('j', 'joe')], 0, 10, bills);
     expect(a.players.map(p => p.shareCents)).toEqual([0, 450, 450]); // Joe is now a player and still pays his half
+  });
+});
+
+describe('payments already made (partial or full)', () => {
+  const pl = (id: string, bi: number, co: number) => ({ id, name: id.toUpperCase(), buyInCents: bi, cashOutCents: co });
+  const base = [pl('a', 10000, 15000), pl('b', 10000, 7000), pl('c', 10000, 8000)]; // a +50, b -30, c -20
+  const net = (a: ReturnType<typeof solve>) => {
+    const m = new Map<string, number>();
+    for (const t of a.transfers) { m.set(t.fromId, (m.get(t.fromId) ?? 0) - t.amountCents); m.set(t.toId, (m.get(t.toId) ?? 0) + t.amountCents); }
+    return m;
+  };
+
+  it('a part payment leaves only the rest to pay', () => {
+    const a = solve(base, 0, 100, [], false, [{ id: 'p1', fromId: 'b', toId: 'a', cents: 1200, t: 0 }]);
+    expect(a.transfers.find(t => t.fromId === 'b')?.amountCents).toBe(1800); // 30 - 12
+    expect(a.players.find(p => p.id === 'b')!.paidOutCents).toBe(1200);
+    expect(a.players.find(p => p.id === 'a')!.receivedCents).toBe(1200);
+    expect(a.players.find(p => p.id === 'b')!.remainingCents).toBe(-1800);
+    expect(a.players.find(p => p.id === 'b')!.finalCents).toBe(-3000); // the result itself never changes
+    expect(net(a).get('a')).toBe(3800);
+  });
+
+  it('a full payment settles that person; everything paid leaves no transfers', () => {
+    const pays = [{ id: '1', fromId: 'b', toId: 'a', cents: 3000, t: 0 }, { id: '2', fromId: 'c', toId: 'a', cents: 2000, t: 0 }];
+    expect(solve(base, 0, 100, [], false, pays).transfers).toHaveLength(0);
+  });
+
+  it('paying more than owed turns it around; zero-sum always holds', () => {
+    const a = solve(base, 0, 100, [], false, [{ id: '1', fromId: 'b', toId: 'a', cents: 4000, t: 0 }]);
+    expect(a.players.find(p => p.id === 'b')!.remainingCents).toBe(1000); // b paid $10 too much and is now owed $10
+    expect(a.transfers.some(t => t.toId === 'b' && t.amountCents === 1000)).toBe(true);
+    const total = a.transfers.reduce((x, t) => x + t.amountCents, 0);
+    expect(total).toBeGreaterThan(0);
+    const n = net(a);
+    expect([...n.values()].reduce((x, y) => x + y, 0)).toBe(0);
+  });
+
+  it('works with guests, the house, expenses and rounding, and ignores unknown people', () => {
+    const bills = [{ id: 'b1', label: 'Pizza', cents: 3000, guest: 'Zed' }];
+    const a = solve(base, 0, 100, bills, false, [{ id: '1', fromId: 'a', toId: 'guest:zed', cents: 500, t: 0 }, { id: '2', fromId: 'ghost', toId: 'a', cents: 999, t: 0 }]);
+    expect(a.guests[0].receivedCents).toBe(500);
+    expect(a.guests[0].remainingCents).toBe(a.guests[0].finalCents - 500);
+    const total = [...net(a).values()].reduce((x, y) => x + y, 0);
+    expect(total).toBe(0);
+    const r = solve(base, 0, 100, [], true, [{ id: '1', fromId: 'b', toId: 'a', cents: 1234, t: 0 }]);
+    expect(r.transfers.every(t => t.amountCents % 100 === 0)).toBe(true);
+  });
+
+  it('random games stay exact after random payments', () => {
+    let seed = 5;
+    const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+    for (let t = 0; t < 400; t++) {
+      const n = 2 + rnd(7);
+      const players = Array.from({ length: n }, (_, i) => pl(`p${i}`, 10000, 0));
+      let left = n * 10000;
+      players.forEach((p, i) => { p.cashOutCents = i === n - 1 ? left : rnd(left + 1); left -= p.cashOutCents; });
+      const pays = Array.from({ length: rnd(5) }, (_, i) => ({ id: `x${i}`, fromId: `p${rnd(n)}`, toId: `p${rnd(n)}`, cents: 1 + rnd(20000), t: 0 }));
+      const a = solve(players, 0, 100, [], false, pays);
+      const m = net(a);
+      expect([...m.values()].reduce((x, y) => x + y, 0)).toBe(0);
+      for (const p of a.players) expect(m.get(p.id) ?? 0).toBe(p.remainingCents);
+    }
+  });
+
+  it('cleans payments from storage and writes them into the notepad and receipt', () => {
+    expect(sanitizePayments([{ fromId: 'a', toId: 'a', cents: 5 }, { fromId: 'a', toId: 'b', cents: -1 }, { fromId: 'a', toId: 'b', cents: 1e12 }, null, { id: 'ok', fromId: 'a', toId: 'b', cents: 250.4, t: 7 }])).toEqual([{ id: 'ok', fromId: 'a', toId: 'b', cents: 250, t: 7 }]);
+    expect(sanitizePayments(Array.from({ length: 200 }, (_, i) => ({ fromId: 'a', toId: 'b', cents: 100 + i }))).length).toBe(60);
+    const pays = [{ id: '1', fromId: 'b', toId: 'a', cents: 1200, t: 0 }];
+    const text = buildNotepad({ id: 's', name: 'G', defaultBuyIn: 100, expenseCents: 0, isEnded: true, paid: {}, players: base, payments: pays });
+    expect(text).toContain('PAYMENTS ALREADY MADE');
+    expect(text).toContain('B paid A: $12.00');
+    const back = parseBackup(text);
+    expect(back?.kind === 'session' && back.session.payments?.[0].cents).toBe(1200);
+    const a = solve(base, 0, 100, [], false, pays);
+    expect(buildReceipt('G', a, {}, null, pays)).toContain('Already paid:');
+    expect(paymentName(a, 'a')).toBe('A');
   });
 });

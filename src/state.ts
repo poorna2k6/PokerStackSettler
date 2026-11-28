@@ -1,5 +1,5 @@
 import {
-  MAX_BILLS, MAX_GUESTS, MAX_BILL_CENTS, MAX_LOG, MAX_CHIPS_PER_BUYIN, chipRateCents, chipSummary, reconcileChips, safeChipCount, formatCurrency, buildNotepad, parseBackup, parseBuyInUnit, reconcile, solve, toCents,
+  MAX_BILLS, MAX_GUESTS, MAX_BILL_CENTS, MAX_LOG, MAX_PAYMENTS, MAX_PAYMENT_CENTS, type Payment, paymentName, MAX_CHIPS_PER_BUYIN, chipRateCents, chipSummary, reconcileChips, safeChipCount, formatCurrency, buildNotepad, parseBackup, parseBuyInUnit, reconcile, solve, toCents,
   type Bill, type Player, type ReconcileMode, type SavedSession, type SessionData
 } from './engine';
 import { PRESETS, type Preset } from './presets';
@@ -108,10 +108,10 @@ export function previewAudit() {
       : reconcile(players, s.expenseCents, 'proRataWinners', s.defaultBuyIn);
     if (solve(fixed, s.expenseCents, s.defaultBuyIn).isBalanced) players = fixed;
   }
-  return solve(players, s.expenseCents, s.defaultBuyIn, s.bills ?? [], s.round === true);
+  return solve(players, s.expenseCents, s.defaultBuyIn, s.bills ?? [], s.round === true, s.payments ?? []);
 }
 
-export const audit = () => solve(state.session.players, state.session.expenseCents, state.session.defaultBuyIn, state.session.bills ?? [], state.session.round === true);
+export const audit = () => solve(state.session.players, state.session.expenseCents, state.session.defaultBuyIn, state.session.bills ?? [], state.session.round === true, state.session.payments ?? []);
 export { paidKey } from './engine';
 
 type Share = NonNullable<SessionData['share']>;
@@ -137,18 +137,43 @@ function replaceSession(next: SessionData) {
  * Becoming the host of a table someone else was running. The table that was open on this phone is kept in
  * History first, so nothing is lost.
  */
-export function adoptSharedSession(s: { name: string; defaultBuyIn: number; expenseCents: number; isEnded: boolean; players: Player[]; paid: Record<string, boolean>; bills?: Bill[]; log?: { t: number; m: string }[]; note?: string; round?: boolean; chipsPerBuyIn?: number }, share: NonNullable<SessionData['share']>) {
+export function adoptSharedSession(s: { name: string; defaultBuyIn: number; expenseCents: number; isEnded: boolean; players: Player[]; paid: Record<string, boolean>; bills?: Bill[]; log?: { t: number; m: string }[]; note?: string; round?: boolean; chipsPerBuyIn?: number; payments?: Payment[] }, share: NonNullable<SessionData['share']>) {
   const cur = state.session;
   if (!cur.isDemo && cur.players.length > 0 && cur.share?.code !== share.code) saveToHistory('Saved before taking over a table');
   replaceSession({
     id: uid('sess'), name: s.name, defaultBuyIn: s.defaultBuyIn, chipsPerBuyIn: s.chipsPerBuyIn, expenseCents: s.expenseCents, isEnded: s.isEnded,
-    isDemo: false, share, players: s.players.map(p => ({ ...p })), paid: { ...s.paid }, bills: (s.bills ?? []).map(b => ({ ...b })), log: (s.log ?? []).map(e => ({ ...e })), note: s.note ?? '', round: s.round === true
+    isDemo: false, share, players: s.players.map(p => ({ ...p })), paid: { ...s.paid }, bills: (s.bills ?? []).map(b => ({ ...b })), log: (s.log ?? []).map(e => ({ ...e })), note: s.note ?? '', round: s.round === true, payments: (s.payments ?? []).map(p => ({ ...p }))
   });
   state.tab = 'table';
   commit();
 }
 
 export function setRound(on: boolean) { state.session.round = on; state.session.paid = {}; commit(); }
+/**
+ * Records money one person already handed to another (a part payment or a full one). The balances and the
+ * who-pays-whom list are recomputed from it, so nobody is asked for money they already paid.
+ */
+export function addPayment(fromId: string, toId: string, cents: number): string | null {
+  const s = state.session;
+  const a = audit();
+  const known = (id: string) => a.players.some(p => p.id === id) || a.guests.some(g => g.id === id) || id === '__house_expense__';
+  if (!known(fromId) || !known(toId)) return 'Pick who paid and who received it.';
+  if (fromId === toId) return 'The person who paid and the person who received it must be different.';
+  if (!Number.isFinite(cents) || cents <= 0) return 'Enter an amount greater than $0.';
+  if (cents > MAX_PAYMENT_CENTS) return 'That amount is too large.';
+  if ((s.payments ?? []).length >= MAX_PAYMENTS) return `You can record up to ${MAX_PAYMENTS} payments.`;
+  s.payments = [...(s.payments ?? []), { id: uid('pay'), fromId, toId, cents: Math.round(cents), t: Date.now() }];
+  note(`${paymentName(audit(), fromId)} paid ${paymentName(audit(), toId)} ${formatCurrency(Math.round(cents))}`);
+  commit();
+  return null;
+}
+export function removePayment(id: string) {
+  const gone = (state.session.payments ?? []).find(p => p.id === id);
+  state.session.payments = (state.session.payments ?? []).filter(p => p.id !== id);
+  if (gone) note(`Removed a payment of ${formatCurrency(gone.cents)}`);
+  commit();
+}
+
 export function setNote(v: string) { state.session.note = v.slice(0, 240); commit(); }
 export function setFinalTtl(sec: number) { state.session.finalTtl = sec; commit(); }
 
@@ -162,7 +187,7 @@ export function shareSnapshot() {
   const s = state.session;
   return {
     name: s.name, defaultBuyIn: s.defaultBuyIn, chipsPerBuyIn: s.chipsPerBuyIn, expenseCents: s.expenseCents,
-    isEnded: s.isEnded, players: s.players, paid: s.paid, bills: s.bills ?? [], log: s.log ?? [], note: s.note ?? '', round: s.round === true
+    isEnded: s.isEnded, players: s.players, paid: s.paid, bills: s.bills ?? [], log: s.log ?? [], note: s.note ?? '', round: s.round === true, payments: s.payments ?? []
   };
 }
 
@@ -269,6 +294,7 @@ export function removePlayer(id: string) {
   if (gone) for (const b of state.session.bills ?? []) if (b.payerId === id) { delete b.payerId; b.guest = gone.name; }
   dropEmptied(state.session.bills ?? [], b => { b.sharedBy = b.sharedBy!.filter(x => x !== id); });
   state.session.players = state.session.players.filter(p => p.id !== id);
+  state.session.payments = (state.session.payments ?? []).filter(p => p.fromId !== id && p.toId !== id);
   state.session.paid = {}; // who pays whom changes when someone leaves
   commit();
 }
@@ -391,7 +417,8 @@ function snapshot(status: string): SavedSession {
     players: s.players.map(p => ({ ...p })),
     paid: { ...s.paid },
     bills: (s.bills ?? []).map(b => ({ ...b })),
-    round: s.round === true
+    round: s.round === true,
+    payments: (s.payments ?? []).map(p => ({ ...p }))
   };
 }
 
@@ -446,7 +473,7 @@ export function loadSaved(id: string) {
   if (!s) return;
   replaceSession({
     id: s.id, name: s.name, defaultBuyIn: s.defaultBuyIn, chipsPerBuyIn: s.chipsPerBuyIn, expenseCents: s.expenseCents,
-    isEnded: s.status.startsWith('Completed'), isDemo: false, players: s.players.map(p => ({ ...p })), paid: { ...(s.paid ?? {}) }, bills: (s.bills ?? []).map(b => ({ ...b })), round: s.round === true
+    isEnded: s.status.startsWith('Completed'), isDemo: false, players: s.players.map(p => ({ ...p })), paid: { ...(s.paid ?? {}) }, bills: (s.bills ?? []).map(b => ({ ...b })), round: s.round === true, payments: (s.payments ?? []).map(p => ({ ...p }))
   });
   state.tab = 'table';
   commit();
